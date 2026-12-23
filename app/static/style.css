@@ -26,3 +26,4 @@ article { background:var(--card); border:1px solid var(--line); border-radius:8p
 .notice { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:10px 14px; }
 .error, .bad { color:var(--bad); border-color:var(--bad); }
 .pager { display:flex; gap:20px; margin:16px 0; }
+.qr svg { display:block; max-width:100%; height:auto; border-radius:8px; }

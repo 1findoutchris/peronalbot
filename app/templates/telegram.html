@@ -3,7 +3,7 @@
 {% macro ask(action, label, type, auto, button) %}
 <form method="post" action="/telegram/{{ action }}" class="stack">
   <label for="value">{{ label }}</label>
-  <input id="value" name="value" type="{{ type }}" autocomplete="{{ auto }}" required autofocus>
+  <input id="value" name="value" type="{{ type }}" autocomplete="{{ auto }}" required {{ "autofocus" if action != "phone" }}>
   <button>{{ button }}</button>
 </form>
 {% endmacro %}
@@ -15,14 +15,38 @@
 <p>Your account is connected. This app only reads; it never sends messages.</p>
 <form method="post" action="/telegram/disconnect"><button>Disconnect account</button></form>
 {% elif reader.step == "phone" %}
+{% if reader.login_note %}<p class="notice error" role="alert">{{ reader.login_note }}</p>{% endif %}
+<h2>Scan a QR code</h2>
+<p class="muted">Use a phone where you are already logged in to Telegram. No login code is needed.</p>
+<form method="post" action="/telegram/qr"><button>Show QR code</button></form>
+<h2>Or use a login code</h2>
 {{ ask("phone", "Phone number with country code, such as +1 555 010 0000", "tel", "tel", "Send code") }}
 {% else %}
-{% if reader.step == "code" %}
+{% if reader.step == "qr" %}
+<ol>
+  <li>On your phone, open Telegram and go to <strong>Settings → Devices</strong>.</li>
+  <li>Tap <strong>Link Desktop Device</strong>.</li>
+  <li>Point the phone at this code.</li>
+</ol>
+<div id="qr" class="qr" role="img" aria-label="Telegram login QR code">Loading the code…</div>
+<p class="muted">The code changes about every 30 seconds. This page continues by itself after the scan.</p>
+<script>
+(async function poll() {
+  try {
+    const r = await (await fetch("/telegram/qr")).json();
+    if (r.step !== "qr") { location.href = r.step === "done" ? "/channels" : "/telegram"; return; }
+    const box = document.getElementById("qr");
+    if (r.svg && box.dataset.svg !== r.svg) { box.innerHTML = r.svg; box.dataset.svg = r.svg; }
+  } catch (e) { /* try again */ }
+  setTimeout(poll, 2000);
+})();
+</script>
+{% elif reader.step == "code" %}
 <p class="notice">{{ reader.code_hint }}</p>
 {{ ask("code", "Login code", "text", "one-time-code", "Continue") }}
 {% else %}
 {{ ask("password", "Your Telegram two-step verification password", "password", "off", "Continue") }}
 {% endif %}
-<form method="post" action="/telegram/restart"><button class="plain">Use a different number or ask for a new code</button></form>
+<form method="post" action="/telegram/restart"><button class="plain">{{ "Log in another way" if reader.step != "code" else "Use a different number, a new code or a QR code" }}</button></form>
 {% endif %}
 {% endblock %}

@@ -6,6 +6,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import segno
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -59,6 +60,7 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
         yield
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        reader.stop_qr()
         await reader.close()
         db.close()
 
@@ -81,6 +83,8 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
             if config.must_change_password and path not in ("/settings", "/settings/password", "/logout"):
                 return go("/settings")
         response = await call_next(request)
+        if not path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-store"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
@@ -191,6 +195,12 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
     async def telegram(request: Request):
         return page(request, "telegram.html")
 
+    @app.get("/telegram/qr")
+    async def telegram_qr():
+        """Polled by the QR page. The code is drawn here: it grants access to the account."""
+        svg = segno.make(reader.qr_url).svg_inline(scale=6, border=4, light="white") if reader.qr_url else ""
+        return {"step": reader.step, "svg": svg}
+
     @app.post("/telegram/{action}")
     async def telegram_action(request: Request, action: str, value: str = Form("")):
         if not config.telegram_ready:
@@ -198,6 +208,8 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
         try:
             if action == "phone":
                 await reader.send_code(re.sub(r"[^\d+]", "", value))
+            elif action == "qr":
+                await reader.start_qr()
             elif action == "code":
                 await reader.enter_code(re.sub(r"\D", "", value))
             elif action == "password":

@@ -1,3 +1,4 @@
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as NS
@@ -20,6 +21,7 @@ class FakeClient:
         self.connected = self.authorized = False
         self.flood = self.no_more_codes = self.expired = False
         self.code_type = None
+        self.scan, self.needs_password, self.updates = None, False, None
         self.messages = {
             1: [self.msg(i, f"news {i}") for i in range(1, 61)],
             2: [self.msg(1, "<script>alert(1)</script> 100% https://example.com/a.")],
@@ -51,6 +53,11 @@ class FakeClient:
             raise errors.PasswordHashInvalidError(None)
         self.authorized = True
 
+    async def qr_login(self):
+        assert self.updates  # Telegram reports the scan as an update
+        self.scan = asyncio.Event()
+        return FakeQR(self)
+
     async def log_out(self): self.authorized = False
 
     async def iter_dialogs(self):
@@ -67,10 +74,36 @@ class FakeClient:
             yield m
 
 
+class FakeQR:
+    def __init__(self, client):
+        self.client, self.count = client, 1
+
+    @property
+    def url(self): return f"tg://login?token={self.count}"
+
+    @property
+    def expires(self): return datetime.now(timezone.utc)
+
+    async def recreate(self): self.count += 1
+
+    async def wait(self, timeout):
+        await asyncio.wait_for(self.client.scan.wait(), 0.3)
+        if self.client.needs_password:
+            raise errors.SessionPasswordNeededError(None)
+        self.client.authorized = True
+
+
+def factory_for(fake):
+    def make(_config, receive_updates=False):
+        fake.updates = receive_updates
+        return fake
+    return make
+
+
 @pytest.fixture
 def web(tmp_path):
     fake = FakeClient()
-    app = create_app(Config(1, "hash", "correct horse", tmp_path), lambda _: fake)
+    app = create_app(Config(1, "hash", "correct horse", tmp_path), factory_for(fake))
     with TestClient(app) as client:
         client.fake, client.reader, client.db = fake, app.state.reader, app.state.db
         yield client
@@ -130,6 +163,35 @@ def test_first_code_still_works_when_no_new_one_is_sent(web):
     assert "two-step" in web.post("/telegram/code", data={"value": "12345"}).text
 
 
+@pytest.mark.parametrize("two_step", [False, True])
+def test_qr_login(web, two_step):
+    assert web.get("/telegram/qr").url.path == "/login"
+    web.post("/login", data={"password": "correct horse"})
+    web.fake.needs_password = two_step
+    assert "Link Desktop Device" in web.post("/telegram/qr").text
+    first = web.get("/telegram/qr").json()
+    assert first["step"] == "qr" and first["svg"].startswith("<svg")
+    wait_for(lambda: web.get("/telegram/qr").json()["svg"] not in ("", first["svg"]))  # renewed
+    web.portal.call(web.fake.scan.set)
+    if two_step:
+        wait_for(lambda: web.get("/telegram/qr").json() == {"step": "password", "svg": ""})
+        web.post("/telegram/password", data={"value": "two step"})
+    wait_for(lambda: web.get("/telegram/qr").json()["step"] == "done")
+    assert "News" in web.get("/channels").text
+    assert web.fake.updates is False  # back to the quiet client
+
+
+def test_qr_can_be_cancelled_or_run_out(web, monkeypatch):
+    web.post("/login", data={"password": "correct horse"})
+    web.post("/telegram/qr")
+    task = web.reader.qr_task
+    assert "Phone number" in web.post("/telegram/restart").text
+    wait_for(task.done)
+    monkeypatch.setattr("app.reader.QR_ROUNDS", 1)
+    web.post("/telegram/qr")
+    wait_for(lambda: "not scanned in time" in web.get("/telegram").text)
+
+
 def test_expired_code_goes_back_to_phone(web):
     web.post("/login", data={"password": "correct horse"})
     web.post("/telegram/phone", data={"value": "+1 555"})
@@ -183,7 +245,7 @@ def test_temporary_password_then_keys(tmp_path):
 
     def start(password="temporary password"):
         config = Config(None, "", password, tmp_path, temporary_password=True)
-        return TestClient(create_app(config, lambda _: fake)), config
+        return TestClient(create_app(config, factory_for(fake))), config
 
     web, config = start()
     with web:

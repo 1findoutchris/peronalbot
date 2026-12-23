@@ -12,6 +12,7 @@ from .db import Database
 log = logging.getLogger("reader")
 FIRST_FETCH = 50
 BATCH = 200
+QR_ROUNDS = 20  # each QR code lasts about 30 seconds
 
 
 CODE_SENT = {
@@ -30,12 +31,12 @@ class LoginError(Exception):
     """A login problem that is safe to show to the user."""
 
 
-def make_client(config: Config) -> TelegramClient:
+def make_client(config: Config, receive_updates: bool = False) -> TelegramClient:
     return TelegramClient(
         str(config.data_dir / "telegram"),
         config.api_id,
         config.api_hash,
-        receive_updates=False,
+        receive_updates=receive_updates,
         flood_sleep_threshold=0,
     )
 
@@ -69,9 +70,11 @@ class Reader:
         self.config, self.db = config, db
         self.client_factory = client_factory
         self.client = None
-        self.step = "phone"  # phone -> code -> password -> done
+        self.step = "phone"  # phone -> code or qr -> password -> done
         self.phone = self.code_hash = None
-        self.code_hint = ""
+        self.code_hint = self.login_note = ""
+        self.qr_url = None
+        self.qr_task: asyncio.Task | None = None
         self.last_check: str | None = None
         self.status = ""
         self.lock = asyncio.Lock()
@@ -85,8 +88,55 @@ class Reader:
 
     # --- login ---
 
-    async def send_code(self, phone: str):
+    async def start_qr(self):
+        """Show a QR code that a phone already logged in to Telegram can scan."""
+        self.stop_qr()
         async with self.lock:
+            if self.step == "done":
+                raise LoginError("Telegram is already connected.")
+            self.login_note = ""
+            try:
+                # Telegram announces the scan as an update, which the normal client ignores.
+                await self.close()
+                self.client = self.client_factory(self.config, receive_updates=True)
+                await self.client.connect()
+                qr = await self.client.qr_login()
+                self.qr_url, _ = qr.url, qr.expires
+            except Exception as exc:
+                self.client = None
+                raise login_error(exc) from exc
+            self.step = "qr"
+            self.qr_task = asyncio.create_task(self._watch_qr(qr))
+
+    async def _watch_qr(self, qr):
+        try:
+            for _ in range(QR_ROUNDS):
+                left = (qr.expires - datetime.now(timezone.utc)).total_seconds()
+                try:
+                    await qr.wait(timeout=max(5, left))
+                    async with self.lock:
+                        await self._logged_in()
+                    return
+                except TimeoutError:
+                    await qr.recreate()
+                    self.qr_url, _ = qr.url, qr.expires
+            self.step, self.login_note = "phone", "The QR code was not scanned in time. Try again."
+        except errors.SessionPasswordNeededError:
+            self.step = "password"
+        except Exception as exc:
+            self.step, self.login_note = "phone", str(login_error(exc))
+        finally:
+            self.qr_url = None
+
+    def stop_qr(self):
+        if self.qr_task and not self.qr_task.done():
+            self.qr_task.cancel()
+        self.qr_task = None
+
+    async def send_code(self, phone: str):
+        self.stop_qr()
+        async with self.lock:
+            self.login_note = ""
             try:
                 await self.connect()
                 sent = await self.client.send_code_request(phone)
@@ -122,7 +172,7 @@ class Reader:
                     self.client = self.phone = self.code_hash = None
                     self.step = "phone"
                 raise login_error(exc) from exc
-            self._logged_in()
+            await self._logged_in()
 
     async def enter_password(self, password: str):
         async with self.lock:
@@ -133,16 +183,19 @@ class Reader:
                 await self.client.sign_in(password=password)
             except Exception as exc:
                 raise login_error(exc) from exc
-            self._logged_in()
+            await self._logged_in()
 
-    def _logged_in(self):
+    async def _logged_in(self):
+        await self.close()  # the next client reuses the saved login
+        self.client = None
         self.step, self.status = "done", ""
         self.phone = self.code_hash = None
         self.wake.set()
 
     def restart_login(self):
         if self.step != "done":
-            self.step = "phone"
+            self.stop_qr()
+            self.step, self.login_note = "phone", ""
 
     async def log_out(self):
         async with self.lock:
@@ -152,6 +205,8 @@ class Reader:
             self.step = "phone"
 
     async def change_keys(self, api_id: int, api_hash: str):
+        if self.step != "done":
+            self.stop_qr()
         async with self.lock:
             if self.step == "done":
                 raise LoginError("Disconnect the Telegram account first.")
@@ -200,6 +255,8 @@ class Reader:
     async def check_all(self) -> int:
         """Check every channel once. Returns seconds Telegram asked us to wait."""
         async with self.lock:
+            if self.step == "qr":
+                return 0
             await self.connect()
             if not await self.client.is_user_authorized():
                 if self.step == "done":
