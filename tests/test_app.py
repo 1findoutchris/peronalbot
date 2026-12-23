@@ -34,7 +34,7 @@ class FakeClient:
     def is_connected(self): return self.connected
     async def connect(self): self.connected = True
     async def disconnect(self): self.connected = False
-    async def is_user_authorized(self): return self.authorized
+    async def get_me(self): return NS(id=7) if self.authorized else None
 
     async def send_code_request(self, phone):
         if self.no_more_codes:
@@ -61,6 +61,8 @@ class FakeClient:
     async def log_out(self): self.authorized = False
 
     async def iter_dialogs(self):
+        if not self.authorized:
+            raise errors.SessionRevokedError(None)
         for i, name in ((1, "News"), (2, "Tips")):
             yield NS(is_channel=True, is_group=False, name=name,
                      entity=NS(id=i, access_hash=9, username="news" if i == 1 else None))
@@ -222,6 +224,28 @@ def test_choose_read_search_and_catch_up(web):
 
     web.post("/channels", data={"channel": ["2"]})
     assert {p["channel_id"] for p in web.db.posts(limit=999)} == {2}
+
+
+@pytest.mark.parametrize("noticed_by", ["page", "save", "check"])
+def test_ended_login_is_explained_and_forgotten(web, tmp_path, noticed_by):
+    connect(web)
+    session = tmp_path / "telegram.session"
+    session.write_text("old login")
+    web.fake.authorized = False  # removed under Settings, Devices
+    if noticed_by == "page":
+        assert web.get("/channels").url.path == "/telegram"
+    elif noticed_by == "save":
+        assert web.post("/channels", data={"channel": ["1"]}).url.path == "/telegram"
+    else:
+        web.portal.call(web.reader.wake.set)
+        wait_for(lambda: web.reader.step == "phone")
+    page = web.get("/telegram").text
+    assert "Telegram ended this login" in page and "Show QR code" in page
+    assert not session.exists()
+    web.post("/telegram/qr")
+    web.portal.call(web.fake.scan.set)
+    wait_for(lambda: web.reader.step == "done")
+    assert "News" in web.get("/channels").text
 
 
 def test_flood_wait_is_reported(web):

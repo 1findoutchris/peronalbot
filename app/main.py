@@ -172,6 +172,8 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
         try:
             available = await reader.available_channels()
         except Exception as exc:
+            if reader.step != "done":
+                return go("/telegram")
             return page(request, "channels.html", 502, available=[], active={},
                         error=f"Could not load your channels ({type(exc).__name__}). Try again soon.")
         active = {c["id"]: c for c in db.channels(active_only=True)}
@@ -185,6 +187,8 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
         try:
             available = await reader.available_channels()
         except Exception as exc:
+            if reader.step != "done":
+                return go("/telegram")
             return page(request, "channels.html", 502, available=[], active={},
                         error=f"Nothing was saved ({type(exc).__name__}). Try again soon.")
         db.select_channels([c for c in available if str(c["id"]) in chosen])

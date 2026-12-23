@@ -26,6 +26,10 @@ CODE_SENT_OTHER = "Telegram sent a code. Check the chat named “Telegram” in 
 NO_NEW_CODE = ("Telegram will not send another code yet. Enter the latest one you received: "
                "check the chat named “Telegram” in the app, then your SMS.")
 
+LOGIN_ENDED = ("Telegram ended this login, so the bot was disconnected. This happens when it is removed "
+               "under Settings → Devices in Telegram, or a login alert is answered with “No, it’s not me”. "
+               "Connect again below, and keep the new login.")
+
 
 class LoginError(Exception):
     """A login problem that is safe to show to the user."""
@@ -86,6 +90,14 @@ class Reader:
         if not self.client.is_connected():
             await self.client.connect()
 
+    async def forget_login(self, note: str = ""):
+        """Drop the saved login. An ended one cannot be reused, even to log in again."""
+        await self.close()
+        self.client = self.phone = self.code_hash = None
+        for file in self.config.data_dir.glob("telegram.session*"):
+            file.unlink()
+        self.step, self.login_note = "phone", note
+
     # --- login ---
 
     async def start_qr(self):
@@ -97,7 +109,7 @@ class Reader:
             self.login_note = ""
             try:
                 # Telegram announces the scan as an update, which the normal client ignores.
-                await self.close()
+                await self.forget_login()
                 self.client = self.client_factory(self.config, receive_updates=True)
                 await self.client.connect()
                 qr = await self.client.qr_login()
@@ -138,6 +150,8 @@ class Reader:
         async with self.lock:
             self.login_note = ""
             try:
+                if not self.code_hash:  # no code pending
+                    await self.forget_login()
                 await self.connect()
                 sent = await self.client.send_code_request(phone)
             except errors.SendCodeUnavailableError as exc:
@@ -201,8 +215,7 @@ class Reader:
         async with self.lock:
             await self.connect()
             await self.client.log_out()
-            self.client = None
-            self.step = "phone"
+            await self.forget_login()
 
     async def change_keys(self, api_id: int, api_hash: str):
         if self.step != "done":
@@ -221,7 +234,12 @@ class Reader:
         async with self.lock:
             await self.connect()
             found = []
-            async for dialog in self.client.iter_dialogs():
+            try:
+                dialogs = [d async for d in self.client.iter_dialogs()]
+            except errors.UnauthorizedError:
+                await self.forget_login(LOGIN_ENDED)
+                raise
+            for dialog in dialogs:
                 if dialog.is_channel:
                     entity = dialog.entity
                     found.append({
@@ -258,9 +276,10 @@ class Reader:
             if self.step == "qr":
                 return 0
             await self.connect()
-            if not await self.client.is_user_authorized():
+            # Not is_user_authorized(): it remembers its first answer.
+            if await self.client.get_me() is None:
                 if self.step == "done":
-                    self.step = "phone"
+                    await self.forget_login(LOGIN_ENDED)
                 return 0
             self.step = "done"
         for channel in self.db.channels(active_only=True):
@@ -273,7 +292,10 @@ class Reader:
                 except errors.FloodWaitError as exc:
                     self.status = f"Telegram asked for a pause of {exc.seconds} seconds."
                     return exc.seconds
-                except (errors.UnauthorizedError, ConnectionError):
+                except errors.UnauthorizedError:
+                    await self.forget_login(LOGIN_ENDED)
+                    return 0
+                except ConnectionError:
                     raise
                 except Exception as exc:
                     log.warning("Channel %s failed: %s", channel["id"], type(exc).__name__)
