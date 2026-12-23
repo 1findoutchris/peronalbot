@@ -1,0 +1,213 @@
+"""Reads Telegram channels through the owner's account. It never sends messages."""
+import asyncio
+import logging
+from datetime import datetime, timezone
+
+from telethon import TelegramClient, errors
+from telethon.tl.types import InputPeerChannel
+
+from .config import Config
+from .db import Database
+
+log = logging.getLogger("reader")
+FIRST_FETCH = 50
+BATCH = 200
+
+
+class LoginError(Exception):
+    """A login problem that is safe to show to the user."""
+
+
+def make_client(config: Config) -> TelegramClient:
+    return TelegramClient(
+        str(config.data_dir / "telegram"),
+        config.api_id,
+        config.api_hash,
+        receive_updates=False,
+        flood_sleep_threshold=0,
+    )
+
+
+def media_label(message) -> str | None:
+    for kind in ("photo", "video", "voice", "audio", "sticker", "poll", "document"):
+        if getattr(message, kind, None):
+            return kind.capitalize()
+    return None
+
+
+def login_error(exc: Exception) -> LoginError:
+    if isinstance(exc, errors.FloodWaitError):
+        return LoginError(f"Telegram asks you to wait {exc.seconds} seconds and try again.")
+    messages = {
+        errors.PhoneNumberInvalidError: "That phone number is not valid. Include the country code.",
+        errors.PhoneCodeInvalidError: "That code is not correct.",
+        errors.PhoneCodeExpiredError: "That code has expired. Start again to get a new one.",
+        errors.PasswordHashInvalidError: "That two-step password is not correct.",
+        errors.ApiIdInvalidError: "TELEGRAM_API_ID or TELEGRAM_API_HASH is wrong.",
+    }
+    for kind, text in messages.items():
+        if isinstance(exc, kind):
+            return LoginError(text)
+    log.warning("Telegram login failed: %s", type(exc).__name__)
+    return LoginError(f"Telegram could not complete that ({type(exc).__name__}). Try again.")
+
+
+class Reader:
+    def __init__(self, config: Config, db: Database, client_factory=make_client):
+        self.config, self.db = config, db
+        self.client_factory = client_factory
+        self.client = None
+        self.step = "phone"  # phone -> code -> password -> done
+        self.phone = self.code_hash = None
+        self.last_check: str | None = None
+        self.status = ""
+        self.lock = asyncio.Lock()
+        self.wake = asyncio.Event()
+
+    async def connect(self):
+        if self.client is None:
+            self.client = self.client_factory(self.config)
+        if not self.client.is_connected():
+            await self.client.connect()
+
+    # --- login ---
+
+    async def send_code(self, phone: str):
+        async with self.lock:
+            try:
+                await self.connect()
+                sent = await self.client.send_code_request(phone)
+            except Exception as exc:
+                raise login_error(exc) from exc
+            self.phone, self.code_hash = phone, sent.phone_code_hash
+            self.step = "code"
+
+    async def enter_code(self, code: str):
+        async with self.lock:
+            if self.step != "code":
+                raise LoginError("Start again with your phone number.")
+            try:
+                await self.connect()
+                await self.client.sign_in(self.phone, code, phone_code_hash=self.code_hash)
+            except errors.SessionPasswordNeededError:
+                self.step = "password"
+                return
+            except Exception as exc:
+                if isinstance(exc, errors.PhoneCodeExpiredError):
+                    self.step = "phone"
+                raise login_error(exc) from exc
+            self._logged_in()
+
+    async def enter_password(self, password: str):
+        async with self.lock:
+            if self.step != "password":
+                raise LoginError("Start again with your phone number.")
+            try:
+                await self.connect()
+                await self.client.sign_in(password=password)
+            except Exception as exc:
+                raise login_error(exc) from exc
+            self._logged_in()
+
+    def _logged_in(self):
+        self.step, self.status = "done", ""
+        self.phone = self.code_hash = None
+        self.wake.set()
+
+    def restart_login(self):
+        if self.step != "done":
+            self.step = "phone"
+
+    async def log_out(self):
+        async with self.lock:
+            await self.connect()
+            await self.client.log_out()
+            self.client = None
+            self.step = "phone"
+
+    # --- reading ---
+
+    async def available_channels(self) -> list[dict]:
+        async with self.lock:
+            await self.connect()
+            found = []
+            async for dialog in self.client.iter_dialogs():
+                if dialog.is_channel:
+                    entity = dialog.entity
+                    found.append({
+                        "id": entity.id,
+                        "access_hash": entity.access_hash,
+                        "title": dialog.name or "(no name)",
+                        "username": getattr(entity, "username", None),
+                        "is_group": dialog.is_group,
+                    })
+            return sorted(found, key=lambda c: c["title"].casefold())
+
+    async def check_channel(self, channel):
+        peer = InputPeerChannel(channel["id"], channel["access_hash"])
+        last = channel["last_message_id"]
+        # New channel: its latest posts. Known channel: oldest unseen first, so a
+        # long backlog is caught up over several checks without gaps.
+        options = {"min_id": last, "reverse": True, "limit": BATCH} if last else {"limit": FIRST_FETCH}
+        posts, newest = [], last
+        async for m in self.client.iter_messages(peer, **options):
+            newest = max(newest, m.id)
+            text, media = m.message or "", media_label(m)
+            if text or media:
+                posts.append({
+                    "message_id": m.id,
+                    "posted_at": m.date.astimezone(timezone.utc).isoformat(),
+                    "text": text,
+                    "media": media,
+                })
+        self.db.save_posts(channel["id"], posts, newest)
+
+    async def check_all(self) -> int:
+        """Check every channel once. Returns seconds Telegram asked us to wait."""
+        async with self.lock:
+            await self.connect()
+            if not await self.client.is_user_authorized():
+                if self.step == "done":
+                    self.step = "phone"
+                return 0
+            self.step = "done"
+        for channel in self.db.channels(active_only=True):
+            # Locked per channel, so the dashboard is not held up by a long check.
+            async with self.lock:
+                if self.step != "done":  # disconnected meanwhile
+                    return 0
+                try:
+                    await self.check_channel(channel)
+                except errors.FloodWaitError as exc:
+                    self.status = f"Telegram asked for a pause of {exc.seconds} seconds."
+                    return exc.seconds
+                except (errors.UnauthorizedError, ConnectionError):
+                    raise
+                except Exception as exc:
+                    log.warning("Channel %s failed: %s", channel["id"], type(exc).__name__)
+                    self.db.set_error(channel["id"], type(exc).__name__)
+            await asyncio.sleep(1)
+        self.status = ""
+        self.last_check = datetime.now(timezone.utc).isoformat()
+        return 0
+
+    async def run(self):
+        while True:
+            pause = 0
+            self.wake.clear()
+            try:
+                pause = await self.check_all()
+            except Exception as exc:
+                log.warning("Check failed: %s", type(exc).__name__)
+                self.status = f"Could not reach Telegram ({type(exc).__name__}). Retrying."
+            if pause:
+                await asyncio.sleep(pause + 5)
+                continue
+            try:
+                await asyncio.wait_for(self.wake.wait(), self.config.poll_seconds)
+            except TimeoutError:
+                pass
+
+    async def close(self):
+        if self.client:
+            await self.client.disconnect()

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}My channels{% endblock %}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+{% if request.session.get("ok") %}
+<header><nav>
+  <a href="/">Posts</a><a href="/channels">Channels</a><a href="/telegram">Telegram</a>
+  <form method="post" action="/logout"><button class="plain">Sign out</button></form>
+</nav></header>
+{% endif %}
+<main>
+{% if error %}<p class="notice error" role="alert">{{ error }}</p>{% endif %}
+{% block content %}{% endblock %}
+</main>
+<script>
+document.querySelectorAll("time").forEach(t => {
+  t.textContent = new Date(t.dateTime).toLocaleString([], {dateStyle: "medium", timeStyle: "short"});
+});
+</script>
+</body></html>

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Channels{% endblock %}
+{% block content %}
+<h1>Channels</h1>
+{% if available %}
+<p class="muted">Tick the ones to follow. To add one that is missing, join it in Telegram and reload this page.</p>
+<form method="post" action="/channels" class="stack">
+  {% for c in available %}
+  <label class="row"><input type="checkbox" name="channel" value="{{ c.id }}" {{ "checked" if c.id in active }}>
+    <span dir="auto">{{ c.title }}</span>
+    {% if c.is_group %}<span class="tag">Group</span>{% endif %}
+    {% if c.id in active and active[c.id].error %}<span class="tag bad">Cannot read: {{ active[c.id].error }}</span>{% endif %}
+  </label>
+  {% endfor %}
+  <button>Save</button>
+</form>
+{% elif not error %}
+<p>This Telegram account has not joined any channels yet. Join some in Telegram, then reload this page.</p>
+{% endif %}
+{% endblock %}

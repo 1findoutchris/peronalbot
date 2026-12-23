@@ -1,0 +1,152 @@
+import time
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace as NS
+
+import pytest
+from fastapi.testclient import TestClient
+from telethon import errors
+
+from app.config import Config
+from app.main import create_app, linkify
+
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class FakeClient:
+    """Stands in for Telegram: two channels, a login code and a two-step password."""
+
+    def __init__(self):
+        self.connected = self.authorized = False
+        self.flood = False
+        self.messages = {
+            1: [self.msg(i, f"news {i}") for i in range(1, 61)],
+            2: [self.msg(1, "<script>alert(1)</script> 100% https://example.com/a.")],
+        }
+
+    @staticmethod
+    def msg(i, text):
+        return NS(id=i, message=text, date=START + timedelta(minutes=i))
+
+    def is_connected(self): return self.connected
+    async def connect(self): self.connected = True
+    async def disconnect(self): self.connected = False
+    async def is_user_authorized(self): return self.authorized
+    async def send_code_request(self, phone): return NS(phone_code_hash="h")
+
+    async def sign_in(self, phone=None, code=None, *, password=None, phone_code_hash=None):
+        if password is None:
+            if code != "12345":
+                raise errors.PhoneCodeInvalidError(None)
+            raise errors.SessionPasswordNeededError(None)
+        if password != "two step":
+            raise errors.PasswordHashInvalidError(None)
+        self.authorized = True
+
+    async def log_out(self): self.authorized = False
+
+    async def iter_dialogs(self):
+        for i, name in ((1, "News"), (2, "Tips")):
+            yield NS(is_channel=True, is_group=False, name=name,
+                     entity=NS(id=i, access_hash=9, username="news" if i == 1 else None))
+        yield NS(is_channel=False, is_group=False, name="Private friend", entity=None)
+
+    async def iter_messages(self, peer, min_id=0, reverse=False, limit=None):
+        if self.flood:
+            raise errors.FloodWaitError(None, 30)
+        found = [m for m in self.messages[peer.channel_id] if m.id > min_id]
+        for m in (found if reverse else found[::-1])[:limit]:
+            yield m
+
+
+@pytest.fixture
+def web(tmp_path):
+    fake = FakeClient()
+    app = create_app(Config(1, "hash", "correct horse", tmp_path), lambda _: fake)
+    with TestClient(app) as client:
+        client.fake, client.reader, client.db = fake, app.state.reader, app.state.db
+        yield client
+
+
+def connect(web):
+    web.post("/login", data={"password": "correct horse"})
+    web.post("/telegram/phone", data={"value": "+1 555"})
+    web.post("/telegram/code", data={"value": "12345"})
+    return web.post("/telegram/password", data={"value": "two step"})
+
+
+def wait_for(check):
+    for _ in range(60):
+        if check():
+            return
+        time.sleep(0.1)
+    raise AssertionError("timed out")
+
+
+@pytest.mark.parametrize("path", ["/", "/channels", "/telegram"])
+def test_pages_need_password(web, path):
+    r = web.get(path, follow_redirects=False)
+    assert (r.status_code, r.headers["location"]) == (303, "/login")
+
+
+def test_actions_need_password(web):
+    r = web.post("/telegram/phone", data={"value": "+1555"}, follow_redirects=False)
+    assert r.headers["location"] == "/login" and web.reader.step == "phone"
+
+
+def test_wrong_passwords_are_limited(web):
+    for _ in range(10):
+        assert web.post("/login", data={"password": "no"}).status_code == 401
+    assert web.post("/login", data={"password": "correct horse"}).status_code == 429
+
+
+def test_telegram_login_errors_and_success(web):
+    web.post("/login", data={"password": "correct horse"})
+    web.post("/telegram/phone", data={"value": "+1 555"})
+    assert "code is not correct" in web.post("/telegram/code", data={"value": "1"}).text
+    web.post("/telegram/code", data={"value": "12345"})
+    assert "password is not correct" in web.post("/telegram/password", data={"value": "x"}).text
+    r = web.post("/telegram/password", data={"value": "two step"})
+    assert r.url.path == "/channels" and "News" in r.text and "Private friend" not in r.text
+
+
+def test_choose_read_search_and_catch_up(web):
+    connect(web)
+    web.post("/channels", data={"channel": ["1", "2"]})
+    wait_for(lambda: len(web.db.posts(limit=999)) == 51)  # latest 50 of News + 1
+
+    tips = web.get("/?channel=2").text
+    assert "<script>alert" not in tips and "&lt;script&gt;" in tips
+    assert "https://t.me/c/2/1" in tips
+    assert "news 60" in web.get("/?q=news+60").text
+    assert "news 59" not in web.get("/?q=news+60").text
+    assert [p["channel_id"] for p in web.db.posts("%")] == [2]
+    assert "Older" in web.get("/").text and web.get("/?p=2").status_code == 200
+
+    web.fake.messages[1] += [web.fake.msg(i, f"late {i}") for i in range(61, 311)]
+    web.portal.call(web.reader.wake.set)
+    wait_for(lambda: len(web.db.posts("late", limit=999)) == 200)
+    time.sleep(2.5)  # let that check finish
+    web.portal.call(web.reader.wake.set)
+    wait_for(lambda: len(web.db.posts("late", limit=999)) == 250)
+
+    web.post("/channels", data={"channel": ["2"]})
+    assert {p["channel_id"] for p in web.db.posts(limit=999)} == {2}
+
+
+def test_flood_wait_is_reported(web):
+    web.fake.flood = True
+    connect(web)
+    web.post("/channels", data={"channel": ["1"]})
+    wait_for(lambda: "30 seconds" in web.get("/").text)
+
+
+def test_missing_keys_show_setup_help(tmp_path):
+    with TestClient(create_app(Config(None, "", "correct horse", tmp_path))) as web:
+        web.post("/login", data={"password": "correct horse"})
+        assert "TELEGRAM_API_ID" in web.get("/telegram").text
+
+
+def test_linkify():
+    assert str(linkify('see https://a.b/?x=1&y=2, "ok"')) == (
+        'see <a href="https://a.b/?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">'
+        "https://a.b/?x=1&amp;y=2</a>, &#34;ok&#34;")

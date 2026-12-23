@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Posts</h1>
+{% if not config.telegram_ready or reader.step != "done" %}
+<p class="notice">Telegram is not connected. <a href="/telegram">Connect it</a></p>
+{% elif not channels %}
+<p class="notice">You are not following any channels yet. <a href="/channels">Choose channels</a></p>
+{% endif %}
+{% if reader.status %}<p class="notice error">{{ reader.status }}</p>{% endif %}
+<form method="get" action="/" class="filters">
+  <input name="q" type="search" value="{{ q }}" placeholder="Search posts" aria-label="Search posts">
+  <select name="channel" aria-label="Channel">
+    <option value="">All channels</option>
+    {% for c in channels %}<option value="{{ c.id }}" {{ "selected" if c.id == channel_id }}>{{ c.title }}</option>{% endfor %}
+  </select>
+  <button>Search</button>
+</form>
+{% if reader.last_check %}<p class="muted">Last checked <time datetime="{{ reader.last_check }}">{{ reader.last_check }}</time></p>{% endif %}
+{% for post in posts %}
+<article>
+  <div class="meta"><strong dir="auto">{{ post.title }}</strong>
+    <a href="{{ post_link(post) }}" target="_blank" rel="noopener noreferrer"><time datetime="{{ post.posted_at }}">{{ post.posted_at }}</time></a></div>
+  {% if post.media %}<span class="tag">{{ post.media }}</span>{% endif %}
+  {% if post.text %}<p class="text" dir="auto">{{ post.text | linkify }}</p>{% endif %}
+</article>
+{% else %}
+<p class="muted">{{ "No posts match." if q or channel_id else "No posts yet." }}</p>
+{% endfor %}
+<div class="pager">
+  {% if p > 1 %}<a href="/?{{ {'q': q, 'channel': channel_id or '', 'p': p - 1} | urlencode }}">Newer</a>{% endif %}
+  {% if more %}<a href="/?{{ {'q': q, 'channel': channel_id or '', 'p': p + 1} | urlencode }}">Older</a>{% endif %}
+</div>
+{% endblock %}

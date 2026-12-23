@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Telegram{% endblock %}
+{% macro ask(action, label, type, auto, button) %}
+<form method="post" action="/telegram/{{ action }}" class="stack">
+  <label for="value">{{ label }}</label>
+  <input id="value" name="value" type="{{ type }}" autocomplete="{{ auto }}" required autofocus>
+  <button>{{ button }}</button>
+</form>
+{% endmacro %}
+{% block content %}
+<h1>Telegram</h1>
+{% if not config.telegram_ready %}
+<p class="notice">Set <code>TELEGRAM_API_ID</code> and <code>TELEGRAM_API_HASH</code> in the hosting settings, then restart the app.</p>
+{% elif reader.step == "done" %}
+<p>Your account is connected. This app only reads; it never sends messages.</p>
+<form method="post" action="/telegram/disconnect"><button>Disconnect account</button></form>
+{% elif reader.step == "phone" %}
+{{ ask("phone", "Phone number with country code, such as +1 555 010 0000", "tel", "tel", "Send code") }}
+{% else %}
+{% if reader.step == "code" %}
+<p>Telegram sent a code, usually as a message in your Telegram app.</p>
+{{ ask("code", "Login code", "text", "one-time-code", "Continue") }}
+{% else %}
+{{ ask("password", "Your Telegram two-step verification password", "password", "off", "Continue") }}
+{% endif %}
+<form method="post" action="/telegram/restart"><button class="plain">Start again</button></form>
+{% endif %}
+{% endblock %}
