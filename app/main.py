@@ -6,7 +6,6 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import segno
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,7 +15,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from .config import MIN_PASSWORD, Config
 from .db import Database
-from .reader import LoginError, Reader, make_client
+from .reader import ChannelError, Reader
 
 HERE = Path(__file__).parent
 PAGE = 50
@@ -36,22 +35,21 @@ def linkify(text: str) -> Markup:
 
 
 def post_link(post) -> str:
-    where = post["username"] or f"c/{post['channel_id']}"
-    return f"https://t.me/{where}/{post['message_id']}"
+    return f"https://t.me/{post['username']}/{post['message_id']}"
 
 
 def go(path: str) -> RedirectResponse:
     return RedirectResponse(path, status_code=303)
 
 
-def create_app(config: Config | None = None, client_factory=make_client) -> FastAPI:
+def create_app(config: Config | None = None, transport=None) -> FastAPI:
     logging.basicConfig(level=logging.INFO)
     config = config or Config.from_env()
-    os.umask(0o077)  # the Telegram login is stored here: owner-only files
+    os.umask(0o077)  # passwords are stored here: owner-only files
     config.data_dir.mkdir(parents=True, exist_ok=True)
     config.load()
     db = Database(config.data_dir / "bot.db")
-    reader = Reader(config, db, client_factory)
+    reader = Reader(config, db, transport)
     failures: list[float] = []
 
     @asynccontextmanager
@@ -60,7 +58,6 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
         yield
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        reader.stop_qr()
         await reader.close()
         db.close()
 
@@ -140,18 +137,6 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
         request.session["ok"] = config.session_tag()
         return page(request, "settings.html", saved="Password changed.")
 
-    @app.post("/settings/keys")
-    async def save_keys(request: Request, api_id: str = Form(""), api_hash: str = Form("")):
-        api_id, api_hash = api_id.strip(), api_hash.strip().lower()
-        if not re.fullmatch(r"[1-9][0-9]{0,9}", api_id) or not re.fullmatch(r"[0-9a-f]{32}", api_hash):
-            return page(request, "settings.html", 400,
-                        error="Check the keys: api_id is a number and api_hash is 32 letters and numbers.")
-        try:
-            await reader.change_keys(int(api_id), api_hash)
-        except LoginError as exc:
-            return page(request, "settings.html", 400, error=str(exc))
-        return go("/telegram")
-
     @app.post("/logout")
     async def logout(request: Request):
         request.session.clear()
@@ -165,67 +150,24 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
         return page(request, "posts.html", posts=rows[:PAGE], more=len(rows) > PAGE,
                     channels=db.channels(active_only=True), q=q, channel_id=channel_id, p=p)
 
+    def channels_page(request, status_code=200, **context):
+        return page(request, "channels.html", status_code, channels=db.channels(active_only=True), **context)
+
     @app.get("/channels")
     async def channels(request: Request):
-        if reader.step != "done":
-            return go("/telegram")
-        try:
-            available = await reader.available_channels()
-        except Exception as exc:
-            if reader.step != "done":
-                return go("/telegram")
-            return page(request, "channels.html", 502, available=[], active={},
-                        error=f"Could not load your channels ({type(exc).__name__}). Try again soon.")
-        active = {c["id"]: c for c in db.channels(active_only=True)}
-        return page(request, "channels.html", available=available, active=active)
+        return channels_page(request)
 
     @app.post("/channels")
-    async def save_channels(request: Request):
-        if reader.step != "done":
-            return go("/telegram")
-        chosen = set((await request.form()).getlist("channel"))
+    async def add_channel(request: Request, channel: str = Form("")):
         try:
-            available = await reader.available_channels()
-        except Exception as exc:
-            if reader.step != "done":
-                return go("/telegram")
-            return page(request, "channels.html", 502, available=[], active={},
-                        error=f"Nothing was saved ({type(exc).__name__}). Try again soon.")
-        db.select_channels([c for c in available if str(c["id"]) in chosen])
-        reader.wake.set()
-        return go("/")
+            await reader.add(channel)
+        except ChannelError as exc:
+            return channels_page(request, 400, error=str(exc), value=channel)
+        return go("/channels")
 
-    @app.get("/telegram")
-    async def telegram(request: Request):
-        return page(request, "telegram.html")
-
-    @app.get("/telegram/qr")
-    async def telegram_qr():
-        """Polled by the QR page. The code is drawn here: it grants access to the account."""
-        svg = segno.make(reader.qr_url).svg_inline(scale=6, border=4, light="white") if reader.qr_url else ""
-        return {"step": reader.step, "svg": svg}
-
-    @app.post("/telegram/{action}")
-    async def telegram_action(request: Request, action: str, value: str = Form("")):
-        if not config.telegram_ready:
-            return go("/telegram")
-        try:
-            if action == "phone":
-                await reader.send_code(re.sub(r"[^\d+]", "", value))
-            elif action == "qr":
-                await reader.start_qr()
-            elif action == "code":
-                await reader.enter_code(re.sub(r"\D", "", value))
-            elif action == "password":
-                await reader.enter_password(value)
-            elif action == "restart":
-                reader.restart_login()
-            elif action == "disconnect":
-                await reader.log_out()
-        except LoginError as exc:
-            return page(request, "telegram.html", 400, error=str(exc))
-        except Exception as exc:
-            return page(request, "telegram.html", 502, error=f"Telegram problem: {type(exc).__name__}")
-        return go("/channels" if reader.step == "done" else "/telegram")
+    @app.post("/channels/{channel_id}/remove")
+    async def remove_channel(channel_id: int):
+        db.remove_channel(channel_id)
+        return go("/channels")
 
     return app

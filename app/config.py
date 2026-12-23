@@ -23,11 +23,9 @@ def matches(password: str, hashed: str) -> bool:
 class Config:
     """Settings from the environment, overridden by those saved on the dashboard."""
 
-    api_id: int | None
-    api_hash: str
     password: str
     data_dir: Path
-    poll_seconds: int = 120
+    poll_seconds: int = 300
     secure_cookies: bool = False
     temporary_password: bool = False
     saved: dict = field(default_factory=dict)
@@ -37,14 +35,10 @@ class Config:
         password = os.environ.get("DASHBOARD_PASSWORD", "")
         if len(password) < MIN_PASSWORD:
             raise SystemExit(f"Set DASHBOARD_PASSWORD to at least {MIN_PASSWORD} characters.")
-        api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
-        api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
         return cls(
-            api_id=int(api_id) if api_id.isascii() and api_id.isdigit() else None,
-            api_hash="" if api_hash == "CHANGE_ME" else api_hash,
             password=password,
             data_dir=Path(os.environ.get("DATA_DIR", "data")),
-            poll_seconds=max(60, int(os.environ.get("POLL_SECONDS") or 120)),
+            poll_seconds=max(60, int(os.environ.get("POLL_SECONDS") or 300)),
             secure_cookies=bool(os.environ.get("RAILWAY_ENVIRONMENT_ID")),
             temporary_password=os.environ.get("DASHBOARD_PASSWORD_TEMPORARY") == "1",
         )
@@ -59,8 +53,13 @@ class Config:
         # A new DASHBOARD_PASSWORD beats the saved one: the way back in if it is forgotten.
         if "password" in self.saved and not matches(self.password, self.saved["replaces"]):
             del self.saved["password"], self.saved["replaces"]
-        self.api_id = self.saved.get("api_id", self.api_id)
-        self.api_hash = self.saved.get("api_hash", self.api_hash)
+        # Earlier versions logged in to Telegram. Erase what they stored.
+        for file in self.data_dir.glob("telegram.session*"):
+            file.unlink()
+        if "api_id" in self.saved or "api_hash" in self.saved:
+            self.saved.pop("api_id", None)
+            self.saved.pop("api_hash", None)
+            self._save()
 
     def _save(self, **values):
         saved = {**self.saved, **values}
@@ -68,10 +67,6 @@ class Config:
         temp.write_text(json.dumps(saved))
         temp.replace(self._file)
         self.saved = saved
-
-    def save_keys(self, api_id: int, api_hash: str):
-        self._save(api_id=api_id, api_hash=api_hash)
-        self.api_id, self.api_hash = api_id, api_hash
 
     def save_password(self, password: str):
         self._save(password=hash_password(password), replaces=hash_password(self.password))
@@ -84,10 +79,6 @@ class Config:
     @property
     def must_change_password(self) -> bool:
         return self.temporary_password and "password" not in self.saved
-
-    @property
-    def telegram_ready(self) -> bool:
-        return bool(self.api_id and self.api_hash)
 
     def cookie_secret(self) -> str:
         path = self.data_dir / "cookie.key"

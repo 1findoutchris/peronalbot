@@ -1,327 +1,240 @@
-import asyncio
+import json
+import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace as NS
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-from telethon import errors
-from telethon.tl.types import auth
 
+from app import reader as reader_module
 from app.config import Config
+from app.db import Database
 from app.main import create_app, linkify
+from app.reader import ChannelError, channel_name, parse_page
 
-START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+PASSWORD = "correct horse"
 
 
-class FakeClient:
-    """Stands in for Telegram: two channels, a login code and a two-step password."""
+def post_html(name, number, body, extra=""):
+    return f"""<div class="tgme_widget_message_wrap js-widget_message_wrap">
+      <div class="tgme_widget_message text_not_supported_wrap js-widget_message" data-post="{name}/{number}">
+      <a class="tgme_widget_message_reply"><div class="tgme_widget_message_text js-message_reply_text">quoted</div></a>
+      {extra}<div class="tgme_widget_message_text js-message_text" dir="auto">{body}</div>
+      <div class="tgme_widget_message_footer"><a class="tgme_widget_message_date" href="https://t.me/{name}/{number}">
+      <time datetime="2026-01-01T{number // 60 % 24:02d}:{number % 60:02d}:00+00:00" class="time">x</time></a></div></div></div>"""
+
+
+def page_html(title, posts):
+    return (f'<div class="tgme_channel_info_header_title"><span dir="auto">{title}</span></div>'
+            + "".join(posts))
+
+
+class FakeTelegram:
+    """Stands in for t.me, 20 posts a page."""
 
     def __init__(self):
-        self.connected = self.authorized = False
-        self.flood = self.no_more_codes = self.expired = False
-        self.code_type = None
-        self.scan, self.needs_password, self.updates = None, False, None
-        self.messages = {
-            1: [self.msg(i, f"news {i}") for i in range(1, 61)],
-            2: [self.msg(1, "<script>alert(1)</script> 100% https://example.com/a.")],
-        }
+        self.posts = {"News": {i: f"news {i}" for i in range(1, 101)},
+                      "Tips": {1: "<b>100%</b> &lt;script&gt;<br/>see https://example.com/a."}}
+        self.fail_on, self.limited, self.requests = None, False, []
 
-    @staticmethod
-    def msg(i, text):
-        return NS(id=i, message=text, date=START + timedelta(minutes=i))
-
-    def is_connected(self): return self.connected
-    async def connect(self): self.connected = True
-    async def disconnect(self): self.connected = False
-    async def get_me(self): return NS(id=7) if self.authorized else None
-
-    async def send_code_request(self, phone):
-        if self.no_more_codes:
-            raise errors.SendCodeUnavailableError(None)
-        return NS(phone_code_hash="h", type=self.code_type)
-
-    async def sign_in(self, phone=None, code=None, *, password=None, phone_code_hash=None):
-        if password is None:
-            assert phone_code_hash == "h"
-            if self.expired:
-                raise errors.PhoneCodeExpiredError(None)
-            if code != "12345":
-                raise errors.PhoneCodeInvalidError(None)
-            raise errors.SessionPasswordNeededError(None)
-        if password != "two step":
-            raise errors.PasswordHashInvalidError(None)
-        self.authorized = True
-
-    async def qr_login(self):
-        assert self.updates  # Telegram reports the scan as an update
-        self.scan = asyncio.Event()
-        return FakeQR(self)
-
-    async def log_out(self): self.authorized = False
-
-    async def iter_dialogs(self):
-        if not self.authorized:
-            raise errors.SessionRevokedError(None)
-        for i, name in ((1, "News"), (2, "Tips")):
-            yield NS(is_channel=True, is_group=False, name=name,
-                     entity=NS(id=i, access_hash=9, username="news" if i == 1 else None))
-        yield NS(is_channel=False, is_group=False, name="Private friend", entity=None)
-
-    async def iter_messages(self, peer, min_id=0, reverse=False, limit=None):
-        if self.flood:
-            raise errors.FloodWaitError(None, 30)
-        found = [m for m in self.messages[peer.channel_id] if m.id > min_id]
-        for m in (found if reverse else found[::-1])[:limit]:
-            yield m
+    def __call__(self, request):
+        assert request.url.host == "t.me"
+        self.requests.append(str(request.url))
+        if self.limited:
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        if self.fail_on and self.fail_on in str(request.url):
+            return httpx.Response(500)
+        wanted = request.url.path.removeprefix("/s/")
+        name = next((n for n in self.posts if n.lower() == wanted.lower()), None)
+        if not name:
+            return httpx.Response(302, headers={"Location": f"https://t.me/{wanted}"})
+        before = int(request.url.params.get("before", 10**9))
+        ids = sorted(i for i in self.posts[name] if i < before)[-20:]
+        return httpx.Response(200, text=page_html(f"{name} channel", [
+            post_html(name, i, self.posts[name][i]) for i in ids]))
 
 
-class FakeQR:
-    def __init__(self, client):
-        self.client, self.count = client, 1
-
-    @property
-    def url(self): return f"tg://login?token={self.count}"
-
-    @property
-    def expires(self): return datetime.now(timezone.utc)
-
-    async def recreate(self): self.count += 1
-
-    async def wait(self, timeout):
-        await asyncio.wait_for(self.client.scan.wait(), 0.3)
-        if self.client.needs_password:
-            raise errors.SessionPasswordNeededError(None)
-        self.client.authorized = True
+@pytest.fixture(autouse=True)
+def no_pause(monkeypatch):
+    monkeypatch.setattr(reader_module, "PAUSE", 0)
 
 
-def factory_for(fake):
-    def make(_config, receive_updates=False):
-        fake.updates = receive_updates
-        return fake
-    return make
+def start(tmp_path, fake=None, **options):
+    config = Config(options.pop("password", PASSWORD), tmp_path, **options)
+    app = create_app(config, httpx.MockTransport(fake or FakeTelegram()))
+    client = TestClient(app)
+    client.config, client.reader, client.db = config, app.state.reader, app.state.db
+    return client
 
 
 @pytest.fixture
 def web(tmp_path):
-    fake = FakeClient()
-    app = create_app(Config(1, "hash", "correct horse", tmp_path), factory_for(fake))
-    with TestClient(app) as client:
-        client.fake, client.reader, client.db = fake, app.state.reader, app.state.db
+    fake = FakeTelegram()
+    with start(tmp_path, fake) as client:
+        client.fake = fake
         yield client
 
 
-def connect(web):
-    web.post("/login", data={"password": "correct horse"})
-    web.post("/telegram/phone", data={"value": "+1 555"})
-    web.post("/telegram/code", data={"value": "12345"})
-    return web.post("/telegram/password", data={"value": "two step"})
+def sign_in(web, password=PASSWORD):
+    return web.post("/login", data={"password": password})
+
+
+def add(web, name):
+    return web.post("/channels", data={"channel": name})
+
+
+def recheck(web):
+    web.portal.call(web.reader.wake.set)
 
 
 def wait_for(check):
-    for _ in range(60):
+    for _ in range(100):
         if check():
             return
-        time.sleep(0.1)
+        time.sleep(0.05)
     raise AssertionError("timed out")
 
 
-@pytest.mark.parametrize("path", ["/", "/channels", "/telegram"])
+@pytest.mark.parametrize("path", ["/", "/channels", "/settings"])
 def test_pages_need_password(web, path):
     r = web.get(path, follow_redirects=False)
     assert (r.status_code, r.headers["location"]) == (303, "/login")
 
 
 def test_actions_need_password(web):
-    r = web.post("/telegram/phone", data={"value": "+1555"}, follow_redirects=False)
-    assert r.headers["location"] == "/login" and web.reader.step == "phone"
+    assert add(web, "News").url.path == "/login"
+    assert not web.db.channels() and not web.fake.requests
 
 
 def test_wrong_passwords_are_limited(web):
     for _ in range(10):
-        assert web.post("/login", data={"password": "no"}).status_code == 401
-    assert web.post("/login", data={"password": "correct horse"}).status_code == 429
+        assert sign_in(web, "no").status_code == 401
+    assert sign_in(web).status_code == 429
 
 
-def test_telegram_login_errors_and_success(web):
-    web.post("/login", data={"password": "correct horse"})
-    web.post("/telegram/phone", data={"value": "+1 555"})
-    assert "code is not correct" in web.post("/telegram/code", data={"value": "1"}).text
-    web.post("/telegram/code", data={"value": "12345"})
-    assert "password is not correct" in web.post("/telegram/password", data={"value": "x"}).text
-    r = web.post("/telegram/password", data={"value": "two step"})
-    assert r.url.path == "/channels" and "News" in r.text and "Private friend" not in r.text
+def test_add_read_search_remove(web):
+    sign_in(web)
+    assert "News channel" in add(web, "https://t.me/news").text
+    add(web, "@tips")
+    wait_for(lambda: len(web.db.posts(limit=999)) == 61)  # 3 pages of News + 1
+    news, tips = (next(c["id"] for c in web.db.channels() if c["username"] == n) for n in ("News", "Tips"))
 
-
-def test_first_code_still_works_when_no_new_one_is_sent(web):
-    web.post("/login", data={"password": "correct horse"})
-    web.fake.code_type = auth.SentCodeTypeApp(5)
-    assert "not by SMS" in web.post("/telegram/phone", data={"value": "+1 555"}).text
-    web.post("/telegram/restart")
-    web.fake.no_more_codes = True
-    assert "Try again later" in web.post("/telegram/phone", data={"value": "+1 999"}).text
-    r = web.post("/telegram/phone", data={"value": "+1 555"})
-    assert "will not send another code" in r.text and "Login code" in r.text
-    assert "two-step" in web.post("/telegram/code", data={"value": "12345"}).text
-
-
-@pytest.mark.parametrize("two_step", [False, True])
-def test_qr_login(web, two_step):
-    assert web.get("/telegram/qr").url.path == "/login"
-    web.post("/login", data={"password": "correct horse"})
-    web.fake.needs_password = two_step
-    assert "Link Desktop Device" in web.post("/telegram/qr").text
-    first = web.get("/telegram/qr").json()
-    assert first["step"] == "qr" and first["svg"].startswith("<svg")
-    wait_for(lambda: web.get("/telegram/qr").json()["svg"] not in ("", first["svg"]))  # renewed
-    web.portal.call(web.fake.scan.set)
-    if two_step:
-        wait_for(lambda: web.get("/telegram/qr").json() == {"step": "password", "svg": ""})
-        web.post("/telegram/password", data={"value": "two step"})
-    wait_for(lambda: web.get("/telegram/qr").json()["step"] == "done")
-    assert "News" in web.get("/channels").text
-    assert web.fake.updates is False  # back to the quiet client
-
-
-def test_qr_can_be_cancelled_or_run_out(web, monkeypatch):
-    web.post("/login", data={"password": "correct horse"})
-    web.post("/telegram/qr")
-    task = web.reader.qr_task
-    assert "Phone number" in web.post("/telegram/restart").text
-    wait_for(task.done)
-    monkeypatch.setattr("app.reader.QR_ROUNDS", 1)
-    web.post("/telegram/qr")
-    wait_for(lambda: "not scanned in time" in web.get("/telegram").text)
-
-
-def test_expired_code_goes_back_to_phone(web):
-    web.post("/login", data={"password": "correct horse"})
-    web.post("/telegram/phone", data={"value": "+1 555"})
-    web.fake.expired = True
-    r = web.post("/telegram/code", data={"value": "12345"})
-    assert "expired" in r.text and "Phone number" in r.text and web.reader.client is None
-
-
-def test_choose_read_search_and_catch_up(web):
-    connect(web)
-    web.post("/channels", data={"channel": ["1", "2"]})
-    wait_for(lambda: len(web.db.posts(limit=999)) == 51)  # latest 50 of News + 1
-
-    tips = web.get("/?channel=2").text
-    assert "<script>alert" not in tips and "&lt;script&gt;" in tips
-    assert "https://t.me/c/2/1" in tips
-    assert "news 60" in web.get("/?q=news+60").text
-    assert "news 59" not in web.get("/?q=news+60").text
-    assert [p["channel_id"] for p in web.db.posts("%")] == [2]
+    page = web.get(f"/?channel={tips}").text
+    assert "<script> " not in page and "&lt;script&gt;" in page and "quoted" not in page
+    assert 'href="https://example.com/a"' in page and "https://t.me/Tips/1" in page
+    page = web.get("/?q=news+100").text
+    assert "news 100" in page and "news 99" not in page
+    assert [p["channel_id"] for p in web.db.posts("%")] == [tips]
     assert "Older" in web.get("/").text and web.get("/?p=2").status_code == 200
 
-    web.fake.messages[1] += [web.fake.msg(i, f"late {i}") for i in range(61, 311)]
-    web.portal.call(web.reader.wake.set)
-    wait_for(lambda: len(web.db.posts("late", limit=999)) == 200)
-    time.sleep(2.5)  # let that check finish
-    web.portal.call(web.reader.wake.set)
-    wait_for(lambda: len(web.db.posts("late", limit=999)) == 250)
-
-    web.post("/channels", data={"channel": ["2"]})
-    assert {p["channel_id"] for p in web.db.posts(limit=999)} == {2}
+    web.post(f"/channels/{news}/remove")
+    assert {p["channel_id"] for p in web.db.posts(limit=999)} == {tips}
+    add(web, "news")  # same channel again: no duplicate, posts still there
+    assert len(web.db.channels()) == 2 and len(web.db.posts(limit=999)) == 61
 
 
-@pytest.mark.parametrize("noticed_by", ["page", "save", "check"])
-def test_ended_login_is_explained_and_forgotten(web, tmp_path, noticed_by):
-    connect(web)
-    session = tmp_path / "telegram.session"
-    session.write_text("old login")
-    web.fake.authorized = False  # removed under Settings, Devices
-    if noticed_by == "page":
-        assert web.get("/channels").url.path == "/telegram"
-    elif noticed_by == "save":
-        assert web.post("/channels", data={"channel": ["1"]}).url.path == "/telegram"
-    else:
-        web.portal.call(web.reader.wake.set)
-        wait_for(lambda: web.reader.step == "phone")
-    page = web.get("/telegram").text
-    assert "Telegram ended this login" in page and "Show QR code" in page
-    assert not session.exists()
-    web.post("/telegram/qr")
-    web.portal.call(web.fake.scan.set)
-    wait_for(lambda: web.reader.step == "done")
-    assert "News" in web.get("/channels").text
+def test_catches_up_without_gaps_after_a_failure(web):
+    sign_in(web)
+    add(web, "News")
+    wait_for(lambda: len(web.db.posts(limit=999)) == 60)
+    web.fake.posts["News"].update({i: f"late {i}" for i in range(101, 171)})
+    web.fake.fail_on = "before=131"
+    recheck(web)
+    wait_for(lambda: "Trying again soon" in web.get("/channels").text)
+    assert not web.db.posts("late")
+    web.fake.fail_on = None
+    recheck(web)
+    wait_for(lambda: len(web.db.posts("late", limit=999)) == 70)
+    wait_for(lambda: "Trying again soon" not in web.get("/channels").text)
 
 
-def test_flood_wait_is_reported(web):
-    web.fake.flood = True
-    connect(web)
-    web.post("/channels", data={"channel": ["1"]})
-    wait_for(lambda: "30 seconds" in web.get("/").text)
+def test_unreadable_channels_are_refused(web):
+    sign_in(web)
+    assert "no public web page" in add(web, "t.me/nothing_here").text
+    assert "private channel" in add(web, "https://t.me/+AbC123").text
+    assert "not a channel name" in add(web, "../evil?x").text
+    assert not web.db.channels()
 
 
-def test_missing_keys_show_setup_help(tmp_path):
-    with TestClient(create_app(Config(None, "", "correct horse", tmp_path))) as web:
-        web.post("/login", data={"password": "correct horse"})
-        assert "/settings" in web.get("/telegram").text
+def test_pause_is_respected(web):
+    sign_in(web)
+    add(web, "News")
+    wait_for(lambda: web.db.posts())
+    web.fake.limited = True
+    assert "3 minutes" in add(web, "Tips").text
+    recheck(web)
+    wait_for(lambda: "pause of 3 minutes" in web.get("/").text)
+    count = len(web.fake.requests)
+    recheck(web)
+    time.sleep(0.3)
+    assert len(web.fake.requests) == count
 
 
-KEYS = {"api_id": "123", "api_hash": "A" * 32}
+@pytest.mark.parametrize("value", [
+    "Some_name", "@Some_name", "t.me/Some_name", "https://t.me/s/Some_name", "http://telegram.me/Some_name/12?x=1"])
+def test_channel_name(value):
+    assert channel_name(value) == "Some_name"
 
 
-def test_temporary_password_then_keys(tmp_path):
-    fake = FakeClient()
+@pytest.mark.parametrize("value", ["", "abc", "https://evil.com/Some_name", "a b c d", "t.me/c/123/4"])
+def test_bad_channel_name(value):
+    with pytest.raises(ChannelError):
+        channel_name(value)
 
-    def start(password="temporary password"):
-        config = Config(None, "", password, tmp_path, temporary_password=True)
-        return TestClient(create_app(config, factory_for(fake))), config
 
-    web, config = start()
-    with web:
-        web.post("/login", data={"password": "temporary password"})
+def test_parse_media_links_and_service_messages():
+    photo = '<a class="tgme_widget_message_photo_wrap" href="x"></a>'
+    joined = post_html("abcd", 3, "Channel created").replace("js-widget_message\"", "js-widget_message service_message\"")
+    posts = parse_page(page_html("T", [
+        post_html("abcd", 1, '<a href="https://a.b/c">here</a> <a href="?q=%23tag">#tag</a> '
+                             '<i class="emoji"><b>😀</b></i> <a href="https://t.me/x_y_z">@x_y_z</a>', photo),
+        post_html("abcd", 2, ""), joined]), "abcd").posts
+    assert [(p["message_id"], p["text"], p["media"]) for p in posts] == [
+        (1, "here (https://a.b/c) #tag 😀 @x_y_z", "Photo"), (2, "", "Open in Telegram to view")]
+
+
+def test_upgrade_erases_login_and_keeps_public_channels(tmp_path):
+    (tmp_path / "telegram.session").write_text("old login")
+    (tmp_path / "settings.json").write_text(json.dumps({"api_id": 1, "api_hash": "secret"}))
+    Database(tmp_path / "bot.db").close()
+    with sqlite3.connect(tmp_path / "bot.db") as old:
+        old.execute("INSERT INTO channels (id, access_hash, title, username, last_message_id) VALUES (555, 9, 'News', 'News', 98)")
+        old.execute("INSERT INTO channels (id, access_hash, title) VALUES (556, 9, 'Secret club')")
+    old.close()
+    with start(tmp_path) as web:
+        sign_in(web)
+        wait_for(lambda: len(web.db.posts(limit=999)) == 2)
+        wait_for(lambda: "private channel or group" in web.get("/channels").text)
+        assert web.get("/telegram").status_code == 404
+    assert not (tmp_path / "telegram.session").exists()
+    assert "secret" not in (tmp_path / "settings.json").read_text()
+
+
+def test_temporary_password(tmp_path):
+    with start(tmp_path, temporary_password=True) as web:
+        sign_in(web)
         old_cookies = dict(web.cookies)
-        assert web.get("/telegram").url.path == "/settings"
-        web.post("/settings/keys", data=KEYS)
-        assert not config.telegram_ready  # nothing works before the change
+        assert web.get("/channels").url.path == "/settings"
 
         def change(current, new, repeat=None):
-            return web.post("/settings/password", data={
-                "current": current, "new": new, "repeat": repeat or new})
+            return web.post("/settings/password", data={"current": current, "new": new, "repeat": repeat or new})
         assert change("wrong", "my own password").status_code == 401
-        assert change("temporary password", "short").status_code == 400
-        assert change("temporary password", "my own password", "other password").status_code == 400
-        assert change("temporary password", "temporary password").status_code == 400
-        assert "Password changed" in change("temporary password", "my own password").text
+        assert change(PASSWORD, "short").status_code == 400
+        assert change(PASSWORD, "my own password", "other password").status_code == 400
+        assert change(PASSWORD, PASSWORD).status_code == 400
+        assert "Password changed" in change(PASSWORD, "my own password").text
         assert web.get("/").url.path == "/"
-
         web.cookies.clear()
         web.cookies.update(old_cookies)
         assert web.get("/").url.path == "/login"  # other browsers are signed out
-        web.cookies.clear()
-        assert web.post("/login", data={"password": "temporary password"}).status_code == 401
-        web.post("/login", data={"password": "my own password"})
-        assert web.post("/settings/keys", data={**KEYS, "api_id": "x"}).status_code == 400
-        assert web.post("/settings/keys", data=KEYS).url.path == "/telegram"
-        assert (config.api_id, config.api_hash) == (123, "a" * 32)
-        assert "a" * 32 not in web.get("/settings").text
-
-    web, config = start()  # restart: both survive
-    with web:
-        assert config.telegram_ready
-        assert web.post("/login", data={"password": "my own password"}).url.path == "/"
     assert "my own password" not in (tmp_path / "settings.json").read_text()
 
-    web, _ = start("a new hosting password")  # forgotten password: reset from hosting
-    with web:
-        assert web.post("/login", data={"password": "my own password"}).status_code == 401
-        assert web.post("/login", data={"password": "a new hosting password"}).status_code == 200
-
-
-def test_keys_locked_while_connected(web):
-    connect(web)
-    assert "Disconnect" in web.post("/settings/keys", data=KEYS).text
-
-
-def test_placeholders_count_as_missing(monkeypatch):
-    monkeypatch.setenv("DASHBOARD_PASSWORD", "long enough password")
-    monkeypatch.setenv("TELEGRAM_API_ID", "0")
-    monkeypatch.setenv("TELEGRAM_API_HASH", "CHANGE_ME")
-    assert not Config.from_env().telegram_ready
+    with start(tmp_path) as web:  # survives a restart
+        assert sign_in(web).status_code == 401
+        assert sign_in(web, "my own password").url.path == "/"
+    with start(tmp_path, password="a new hosting password") as web:  # forgotten: reset from hosting
+        assert sign_in(web, "my own password").status_code == 401
+        assert sign_in(web, "a new hosting password").status_code == 200
 
 
 def test_linkify():

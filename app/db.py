@@ -38,20 +38,28 @@ class Database:
             f"SELECT * FROM channels {where} ORDER BY title COLLATE NOCASE"
         ).fetchall()
 
-    def select_channels(self, selected: list[dict]):
-        """Follow exactly these channels. Posts of dropped channels are kept."""
+    def add_channel(self, username: str, title: str):
+        """Follow a channel. One that was removed before keeps its posts."""
         with self.conn:
-            self.conn.execute("UPDATE channels SET active = 0")
-            self.conn.executemany(
-                """INSERT INTO channels (id, access_hash, title, username)
-                   VALUES (:id, :access_hash, :title, :username)
-                   ON CONFLICT (id) DO UPDATE SET access_hash = excluded.access_hash,
-                     title = excluded.title, username = excluded.username,
-                     active = 1, error = NULL""",
-                selected,
-            )
+            known = self.conn.execute(
+                "SELECT id FROM channels WHERE username = ? COLLATE NOCASE", (username,)
+            ).fetchone()
+            if known:
+                self.conn.execute(
+                    "UPDATE channels SET active = 1, error = NULL, title = ? WHERE id = ?",
+                    (title, known["id"]),
+                )
+            else:  # access_hash is left over from the version that logged in
+                self.conn.execute(
+                    "INSERT INTO channels (access_hash, title, username) VALUES (0, ?, ?)",
+                    (title, username),
+                )
 
-    def save_posts(self, channel_id: int, posts: list[dict], last_message_id: int):
+    def remove_channel(self, channel_id: int):
+        with self.conn:
+            self.conn.execute("UPDATE channels SET active = 0 WHERE id = ?", (channel_id,))
+
+    def save_posts(self, channel_id: int, posts: list[dict], last_message_id: int, title: str):
         with self.conn:
             self.conn.executemany(
                 """INSERT OR IGNORE INTO posts
@@ -59,9 +67,9 @@ class Database:
                 [{"channel_id": channel_id, **p} for p in posts],
             )
             self.conn.execute(
-                """UPDATE channels SET error = NULL,
+                """UPDATE channels SET error = NULL, title = ?,
                    last_message_id = MAX(last_message_id, ?) WHERE id = ?""",
-                (last_message_id, channel_id),
+                (title, last_message_id, channel_id),
             )
 
     def set_error(self, channel_id: int, error: str):

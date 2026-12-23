@@ -1,10 +1,8 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>Posts</h1>
-{% if not config.telegram_ready or reader.step != "done" %}
-<p class="notice">Telegram is not connected. <a href="/telegram">Connect it</a></p>
-{% elif not channels %}
-<p class="notice">You are not following any channels yet. <a href="/channels">Choose channels</a></p>
+{% if not channels %}
+<p class="notice">You are not following any channels yet. <a href="/channels">Add one</a></p>
 {% endif %}
 {% if reader.status %}<p class="notice error">{{ reader.status }}</p>{% endif %}
 <form method="get" action="/" class="filters">

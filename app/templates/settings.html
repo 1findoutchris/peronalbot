@@ -14,19 +14,4 @@
   <input id="repeat" name="repeat" type="password" autocomplete="new-password" minlength="10" required>
   <button>Change password</button>
 </form>
-{% if not config.must_change_password %}
-<h2>Telegram keys</h2>
-{% if reader.step == "done" %}
-<p>Your account is connected. To change the keys, <a href="/telegram">disconnect it</a> first.</p>
-{% else %}
-<p class="muted">{{ "Keys are saved. Enter new ones to replace them." if config.telegram_ready else "Get these from my.telegram.org, under API development tools." }}</p>
-<form method="post" action="/settings/keys" class="stack">
-  <label for="api_id">api_id (a number)</label>
-  <input id="api_id" name="api_id" inputmode="numeric" autocomplete="off" required>
-  <label for="api_hash">api_hash (32 letters and numbers)</label>
-  <input id="api_hash" name="api_hash" type="password" autocomplete="off" required>
-  <button>Save keys</button>
-</form>
-{% endif %}
-{% endif %}
 {% endblock %}
