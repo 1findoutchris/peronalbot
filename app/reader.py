@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timezone
 
 from telethon import TelegramClient, errors
-from telethon.tl.types import InputPeerChannel
+from telethon.tl.types import InputPeerChannel, auth
 
 from .config import Config
 from .db import Database
@@ -12,6 +12,18 @@ from .db import Database
 log = logging.getLogger("reader")
 FIRST_FETCH = 50
 BATCH = 200
+
+
+CODE_SENT = {
+    auth.SentCodeTypeApp: "Telegram sent the code inside the Telegram app, not by SMS. "
+                          "Open the chat named “Telegram” on a device where you are logged in.",
+    auth.SentCodeTypeSms: "Telegram sent the code by SMS.",
+    auth.SentCodeTypeCall: "Telegram will call you and read out the code.",
+    auth.SentCodeTypeEmailCode: "Telegram sent the code to your login email address.",
+}
+CODE_SENT_OTHER = "Telegram sent a code. Check the chat named “Telegram” in the app, then your SMS."
+NO_NEW_CODE = ("Telegram will not send another code yet. Enter the latest one you received: "
+               "check the chat named “Telegram” in the app, then your SMS.")
 
 
 class LoginError(Exception):
@@ -59,6 +71,7 @@ class Reader:
         self.client = None
         self.step = "phone"  # phone -> code -> password -> done
         self.phone = self.code_hash = None
+        self.code_hint = ""
         self.last_check: str | None = None
         self.status = ""
         self.lock = asyncio.Lock()
@@ -77,9 +90,19 @@ class Reader:
             try:
                 await self.connect()
                 sent = await self.client.send_code_request(phone)
+            except errors.SendCodeUnavailableError as exc:
+                if phone != self.phone or not self.code_hash:
+                    raise LoginError("Telegram will not send a code right now. Try again later.") from exc
+                # The code sent earlier still counts, so let it be entered.
+                self.code_hint, self.step = NO_NEW_CODE, "code"
+                return
             except Exception as exc:
                 raise login_error(exc) from exc
+            kind = getattr(sent, "type", None)
+            if isinstance(kind, auth.SentCodeTypeSetUpEmailRequired):
+                raise LoginError("Telegram wants a login email first. Add one in the Telegram app, then try again.")
             self.phone, self.code_hash = phone, sent.phone_code_hash
+            self.code_hint = CODE_SENT.get(type(kind), CODE_SENT_OTHER)
             self.step = "code"
 
     async def enter_code(self, code: str):
@@ -94,6 +117,9 @@ class Reader:
                 return
             except Exception as exc:
                 if isinstance(exc, errors.PhoneCodeExpiredError):
+                    # A new client forgets the dead code, so the next request is a new one.
+                    await self.close()
+                    self.client = self.phone = self.code_hash = None
                     self.step = "phone"
                 raise login_error(exc) from exc
             self._logged_in()

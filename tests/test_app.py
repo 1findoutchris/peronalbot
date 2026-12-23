@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 from fastapi.testclient import TestClient
 from telethon import errors
+from telethon.tl.types import auth
 
 from app.config import Config
 from app.main import create_app, linkify
@@ -17,7 +18,8 @@ class FakeClient:
 
     def __init__(self):
         self.connected = self.authorized = False
-        self.flood = False
+        self.flood = self.no_more_codes = self.expired = False
+        self.code_type = None
         self.messages = {
             1: [self.msg(i, f"news {i}") for i in range(1, 61)],
             2: [self.msg(1, "<script>alert(1)</script> 100% https://example.com/a.")],
@@ -31,10 +33,17 @@ class FakeClient:
     async def connect(self): self.connected = True
     async def disconnect(self): self.connected = False
     async def is_user_authorized(self): return self.authorized
-    async def send_code_request(self, phone): return NS(phone_code_hash="h")
+
+    async def send_code_request(self, phone):
+        if self.no_more_codes:
+            raise errors.SendCodeUnavailableError(None)
+        return NS(phone_code_hash="h", type=self.code_type)
 
     async def sign_in(self, phone=None, code=None, *, password=None, phone_code_hash=None):
         if password is None:
+            assert phone_code_hash == "h"
+            if self.expired:
+                raise errors.PhoneCodeExpiredError(None)
             if code != "12345":
                 raise errors.PhoneCodeInvalidError(None)
             raise errors.SessionPasswordNeededError(None)
@@ -107,6 +116,26 @@ def test_telegram_login_errors_and_success(web):
     assert "password is not correct" in web.post("/telegram/password", data={"value": "x"}).text
     r = web.post("/telegram/password", data={"value": "two step"})
     assert r.url.path == "/channels" and "News" in r.text and "Private friend" not in r.text
+
+
+def test_first_code_still_works_when_no_new_one_is_sent(web):
+    web.post("/login", data={"password": "correct horse"})
+    web.fake.code_type = auth.SentCodeTypeApp(5)
+    assert "not by SMS" in web.post("/telegram/phone", data={"value": "+1 555"}).text
+    web.post("/telegram/restart")
+    web.fake.no_more_codes = True
+    assert "Try again later" in web.post("/telegram/phone", data={"value": "+1 999"}).text
+    r = web.post("/telegram/phone", data={"value": "+1 555"})
+    assert "will not send another code" in r.text and "Login code" in r.text
+    assert "two-step" in web.post("/telegram/code", data={"value": "12345"}).text
+
+
+def test_expired_code_goes_back_to_phone(web):
+    web.post("/login", data={"password": "correct horse"})
+    web.post("/telegram/phone", data={"value": "+1 555"})
+    web.fake.expired = True
+    r = web.post("/telegram/code", data={"value": "12345"})
+    assert "expired" in r.text and "Phone number" in r.text and web.reader.client is None
 
 
 def test_choose_read_search_and_catch_up(web):

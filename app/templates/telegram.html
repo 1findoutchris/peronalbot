@@ -18,11 +18,11 @@
 {{ ask("phone", "Phone number with country code, such as +1 555 010 0000", "tel", "tel", "Send code") }}
 {% else %}
 {% if reader.step == "code" %}
-<p>Telegram sent a code, usually as a message in your Telegram app.</p>
+<p class="notice">{{ reader.code_hint }}</p>
 {{ ask("code", "Login code", "text", "one-time-code", "Continue") }}
 {% else %}
 {{ ask("password", "Your Telegram two-step verification password", "password", "off", "Continue") }}
 {% endif %}
-<form method="post" action="/telegram/restart"><button class="plain">Start again</button></form>
+<form method="post" action="/telegram/restart"><button class="plain">Use a different number or ask for a new code</button></form>
 {% endif %}
 {% endblock %}
