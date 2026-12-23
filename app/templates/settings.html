@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% if saved %}<p class="notice">{{ saved }}</p>{% endif %}
+<h2>Dashboard password</h2>
+{% if config.must_change_password %}<p class="notice">You are using a temporary password. Choose your own to continue.</p>{% endif %}
+<form method="post" action="/settings/password" class="stack">
+  <label for="current">Current password</label>
+  <input id="current" name="current" type="password" autocomplete="current-password" required>
+  <label for="new">New password, at least 10 characters</label>
+  <input id="new" name="new" type="password" autocomplete="new-password" minlength="10" required>
+  <label for="repeat">New password again</label>
+  <input id="repeat" name="repeat" type="password" autocomplete="new-password" minlength="10" required>
+  <button>Change password</button>
+</form>
+{% if not config.must_change_password %}
+<h2>Telegram keys</h2>
+{% if reader.step == "done" %}
+<p>Your account is connected. To change the keys, <a href="/telegram">disconnect it</a> first.</p>
+{% else %}
+<p class="muted">{{ "Keys are saved. Enter new ones to replace them." if config.telegram_ready else "Get these from my.telegram.org, under API development tools." }}</p>
+<form method="post" action="/settings/keys" class="stack">
+  <label for="api_id">api_id (a number)</label>
+  <input id="api_id" name="api_id" inputmode="numeric" autocomplete="off" required>
+  <label for="api_hash">api_hash (32 letters and numbers)</label>
+  <input id="api_hash" name="api_hash" type="password" autocomplete="off" required>
+  <button>Save keys</button>
+</form>
+{% endif %}
+{% endif %}
+{% endblock %}

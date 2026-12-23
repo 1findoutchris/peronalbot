@@ -7,13 +7,17 @@ your own Telegram account and never sends messages.
 
 | Variable | Needed | Meaning |
 |---|---|---|
-| `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | yes | From https://my.telegram.org → API development tools |
+| `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | no | From https://my.telegram.org → API development tools. Can be entered in the dashboard under Settings instead |
 | `DASHBOARD_PASSWORD` | yes | At least 10 characters |
+| `DASHBOARD_PASSWORD_TEMPORARY` | no | `1` makes the dashboard ask for a new password first |
 | `DATA_DIR` | no | Where data is kept (`/data` in Docker) |
 | `POLL_SECONDS` | no | Time between checks, 120 by default, at least 60 |
 
-Keep these out of Git. `DATA_DIR` also holds your Telegram login
-(`telegram.session`): anyone who has that file can use your account.
+A password changed in the dashboard replaces `DASHBOARD_PASSWORD`. If you forget
+it, set `DASHBOARD_PASSWORD` to a new value and redeploy.
+
+Keep these out of Git. `DATA_DIR` also holds keys entered in the dashboard and
+your Telegram login (`telegram.session`): anyone who has that file can use your account.
 
 ## Deploy on Railway
 

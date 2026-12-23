@@ -143,7 +143,70 @@ def test_flood_wait_is_reported(web):
 def test_missing_keys_show_setup_help(tmp_path):
     with TestClient(create_app(Config(None, "", "correct horse", tmp_path))) as web:
         web.post("/login", data={"password": "correct horse"})
-        assert "TELEGRAM_API_ID" in web.get("/telegram").text
+        assert "/settings" in web.get("/telegram").text
+
+
+KEYS = {"api_id": "123", "api_hash": "A" * 32}
+
+
+def test_temporary_password_then_keys(tmp_path):
+    fake = FakeClient()
+
+    def start(password="temporary password"):
+        config = Config(None, "", password, tmp_path, temporary_password=True)
+        return TestClient(create_app(config, lambda _: fake)), config
+
+    web, config = start()
+    with web:
+        web.post("/login", data={"password": "temporary password"})
+        old_cookies = dict(web.cookies)
+        assert web.get("/telegram").url.path == "/settings"
+        web.post("/settings/keys", data=KEYS)
+        assert not config.telegram_ready  # nothing works before the change
+
+        def change(current, new, repeat=None):
+            return web.post("/settings/password", data={
+                "current": current, "new": new, "repeat": repeat or new})
+        assert change("wrong", "my own password").status_code == 401
+        assert change("temporary password", "short").status_code == 400
+        assert change("temporary password", "my own password", "other password").status_code == 400
+        assert change("temporary password", "temporary password").status_code == 400
+        assert "Password changed" in change("temporary password", "my own password").text
+        assert web.get("/").url.path == "/"
+
+        web.cookies.clear()
+        web.cookies.update(old_cookies)
+        assert web.get("/").url.path == "/login"  # other browsers are signed out
+        web.cookies.clear()
+        assert web.post("/login", data={"password": "temporary password"}).status_code == 401
+        web.post("/login", data={"password": "my own password"})
+        assert web.post("/settings/keys", data={**KEYS, "api_id": "x"}).status_code == 400
+        assert web.post("/settings/keys", data=KEYS).url.path == "/telegram"
+        assert (config.api_id, config.api_hash) == (123, "a" * 32)
+        assert "a" * 32 not in web.get("/settings").text
+
+    web, config = start()  # restart: both survive
+    with web:
+        assert config.telegram_ready
+        assert web.post("/login", data={"password": "my own password"}).url.path == "/"
+    assert "my own password" not in (tmp_path / "settings.json").read_text()
+
+    web, _ = start("a new hosting password")  # forgotten password: reset from hosting
+    with web:
+        assert web.post("/login", data={"password": "my own password"}).status_code == 401
+        assert web.post("/login", data={"password": "a new hosting password"}).status_code == 200
+
+
+def test_keys_locked_while_connected(web):
+    connect(web)
+    assert "Disconnect" in web.post("/settings/keys", data=KEYS).text
+
+
+def test_placeholders_count_as_missing(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "long enough password")
+    monkeypatch.setenv("TELEGRAM_API_ID", "0")
+    monkeypatch.setenv("TELEGRAM_API_HASH", "CHANGE_ME")
+    assert not Config.from_env().telegram_ready
 
 
 def test_linkify():

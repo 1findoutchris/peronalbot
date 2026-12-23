@@ -1,5 +1,4 @@
 import asyncio
-import hmac
 import logging
 import os
 import re
@@ -14,7 +13,7 @@ from fastapi.templating import Jinja2Templates
 from markupsafe import Markup, escape
 from starlette.middleware.sessions import SessionMiddleware
 
-from .config import Config
+from .config import MIN_PASSWORD, Config
 from .db import Database
 from .reader import LoginError, Reader, make_client
 
@@ -49,17 +48,17 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
     config = config or Config.from_env()
     os.umask(0o077)  # the Telegram login is stored here: owner-only files
     config.data_dir.mkdir(parents=True, exist_ok=True)
+    config.load()
     db = Database(config.data_dir / "bot.db")
     reader = Reader(config, db, client_factory)
     failures: list[float] = []
 
     @asynccontextmanager
     async def lifespan(_):
-        task = asyncio.create_task(reader.run()) if config.telegram_ready else None
+        task = asyncio.create_task(reader.run())
         yield
-        if task:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await reader.close()
         db.close()
 
@@ -74,9 +73,13 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
 
     @app.middleware("http")
     async def require_password(request: Request, call_next):
-        public = request.url.path in ("/login", "/health") or request.url.path.startswith("/static/")
-        if not public and not request.session.get("ok"):
-            return go("/login")
+        path = request.url.path
+        if path not in ("/login", "/health") and not path.startswith("/static/"):
+            if request.session.get("ok") != config.session_tag():
+                request.session.clear()
+                return go("/login")
+            if config.must_change_password and path not in ("/settings", "/settings/password", "/logout"):
+                return go("/settings")
         response = await call_next(request)
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -89,6 +92,16 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
     )
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
+    def password_problem(password: str) -> tuple[int, str] | None:
+        now = time.monotonic()
+        failures[:] = [t for t in failures if now - t < FAILURE_WINDOW]
+        if len(failures) >= MAX_FAILURES:
+            return 429, "Too many tries. Wait 15 minutes."
+        if not config.check_password(password):
+            failures.append(now)
+            return 401, "Wrong password."
+        return None
+
     @app.get("/health")
     async def health():
         return {"ok": True}
@@ -99,15 +112,41 @@ def create_app(config: Config | None = None, client_factory=make_client) -> Fast
 
     @app.post("/login")
     async def login(request: Request, password: str = Form("")):
-        now = time.monotonic()
-        failures[:] = [t for t in failures if now - t < FAILURE_WINDOW]
-        if len(failures) >= MAX_FAILURES:
-            return page(request, "login.html", 429, error="Too many tries. Wait 15 minutes.")
-        if not hmac.compare_digest(password.encode(), config.password.encode()):
-            failures.append(now)
-            return page(request, "login.html", 401, error="Wrong password.")
-        request.session["ok"] = True
+        if problem := password_problem(password):
+            return page(request, "login.html", problem[0], error=problem[1])
+        request.session["ok"] = config.session_tag()
         return go("/")
+
+    @app.get("/settings")
+    async def settings(request: Request):
+        return page(request, "settings.html")
+
+    @app.post("/settings/password")
+    async def change_password(request: Request, current: str = Form(""),
+                              new: str = Form(""), repeat: str = Form("")):
+        if problem := password_problem(current):
+            return page(request, "settings.html", problem[0], error=problem[1])
+        if len(new) < MIN_PASSWORD:
+            return page(request, "settings.html", 400, error=f"Use at least {MIN_PASSWORD} characters.")
+        if new != repeat:
+            return page(request, "settings.html", 400, error="The new passwords do not match.")
+        if new == current:
+            return page(request, "settings.html", 400, error="Choose a different password.")
+        config.save_password(new)
+        request.session["ok"] = config.session_tag()
+        return page(request, "settings.html", saved="Password changed.")
+
+    @app.post("/settings/keys")
+    async def save_keys(request: Request, api_id: str = Form(""), api_hash: str = Form("")):
+        api_id, api_hash = api_id.strip(), api_hash.strip().lower()
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", api_id) or not re.fullmatch(r"[0-9a-f]{32}", api_hash):
+            return page(request, "settings.html", 400,
+                        error="Check the keys: api_id is a number and api_hash is 32 letters and numbers.")
+        try:
+            await reader.change_keys(int(api_id), api_hash)
+        except LoginError as exc:
+            return page(request, "settings.html", 400, error=str(exc))
+        return go("/telegram")
 
     @app.post("/logout")
     async def logout(request: Request):

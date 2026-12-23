@@ -125,6 +125,15 @@ class Reader:
             self.client = None
             self.step = "phone"
 
+    async def change_keys(self, api_id: int, api_hash: str):
+        async with self.lock:
+            if self.step == "done":
+                raise LoginError("Disconnect the Telegram account first.")
+            await self.close()
+            self.client = None
+            self.step, self.status = "phone", ""
+            self.config.save_keys(api_id, api_hash)
+
     # --- reading ---
 
     async def available_channels(self) -> list[dict]:
@@ -196,7 +205,8 @@ class Reader:
             pause = 0
             self.wake.clear()
             try:
-                pause = await self.check_all()
+                if self.config.telegram_ready:
+                    pause = await self.check_all()
             except Exception as exc:
                 log.warning("Check failed: %s", type(exc).__name__)
                 self.status = f"Could not reach Telegram ({type(exc).__name__}). Retrying."

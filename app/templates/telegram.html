@@ -10,7 +10,7 @@
 {% block content %}
 <h1>Telegram</h1>
 {% if not config.telegram_ready %}
-<p class="notice">Set <code>TELEGRAM_API_ID</code> and <code>TELEGRAM_API_HASH</code> in the hosting settings, then restart the app.</p>
+<p class="notice">Add your Telegram keys in <a href="/settings">Settings</a> first.</p>
 {% elif reader.step == "done" %}
 <p>Your account is connected. This app only reads; it never sends messages.</p>
 <form method="post" action="/telegram/disconnect"><button>Disconnect account</button></form>

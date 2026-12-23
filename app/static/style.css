@@ -4,7 +4,8 @@
 body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
 header { background:var(--card); border-bottom:1px solid var(--line); }
 nav, main { max-width:720px; margin:auto; padding:12px 16px; }
-nav { display:flex; gap:20px; align-items:center; }
+h2 { font-size:1.15rem; margin:24px 0 8px; }
+nav { display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; }
 nav form { margin-left:auto; }
 h1 { font-size:1.5rem; margin:12px 0; }
 a { color:var(--accent); }
