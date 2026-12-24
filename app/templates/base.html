@@ -8,7 +8,7 @@
 <body>
 {% if request.session.get("ok") %}
 <header><nav>
-  <a href="/">Posts</a><a href="/channels">Channels</a><a href="/group">Copy to group</a><a href="/settings">Settings</a>
+  <a href="/">Posts</a><a href="/channels">Channels</a><a href="/group">Copy posts</a><a href="/settings">Settings</a>
   <form method="post" action="/logout"><button class="plain">Sign out</button></form>
 </nav></header>
 {% endif %}

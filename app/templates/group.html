@@ -1,36 +1,36 @@
 {% extends "base.html" %}
-{% block title %}Copy to group{% endblock %}
+{% block title %}Copy posts{% endblock %}
 {% block content %}
-<h1>Copy to group</h1>
+<h1>Copy posts</h1>
 {% set bot = config.bot %}
 {% if notice %}<p class="notice">{{ notice }}</p>{% endif %}
 {% if sharer.error and not error %}<p class="notice error" role="alert">{{ sharer.error }}</p>{% endif %}
 {% if not bot %}
-<p>New posts can be sent to your Telegram group by your own bot, without links or @names.</p>
+<p>New posts can be sent to your Telegram group or channel by your own bot, without links or @names.</p>
 <form method="post" action="/group/connect" class="stack">
   <label for="token">Bot token from BotFather</label>
   <input id="token" name="token" type="password" autocomplete="off" required>
   <button>Connect bot</button>
 </form>
 {% elif not bot.group %}
-<p>Connected to <strong>@{{ bot.username }}</strong>. Now choose the group:</p>
-<ol>
-  <li>In Telegram, add <strong>@{{ bot.username }}</strong> to your group.</li>
-  <li>In the group, send <code>/start@{{ bot.username }}</code></li>
-  <li>Come back here and press the button.</li>
-</ol>
-<form method="post" action="/group/find"><button>Find my group</button></form>
-{% if groups is defined %}
-{% for g in groups %}
-<form method="post" action="/group/choose" class="channel row">
-  <input type="hidden" name="chat_id" value="{{ g.id }}"><strong dir="auto">{{ g.title }}</strong><button>Use this group</button>
-</form>
+<p>Connected to <strong>@{{ bot.username }}</strong>. Now choose where it posts:</p>
+<ul>
+  <li><strong>Group:</strong> add the bot to the group, then send <code>/start@{{ bot.username }}</code> there.</li>
+  <li><strong>Channel:</strong> add the bot as an admin that can post messages. If the channel is not found, publish a post in it.</li>
+</ul>
+<form method="post" action="/group/find"><button>Find my groups and channels</button></form>
+{% if chats is defined %}
+{% for c in chats %}
+<article class="channel">
+  <div><strong dir="auto">{{ c.title }}</strong> <span class="tag">{{ c.kind }}</span></div>
+  <form method="post" action="/group/choose"><input type="hidden" name="chat_id" value="{{ c.id }}"><button>Use this</button></form>
+</article>
 {% else %}
-<p class="notice">No group found yet. Do steps 1 and 2, then try again.</p>
+<p class="notice">Nothing found yet. Add the bot as described above, then try again.</p>
 {% endfor %}
 {% endif %}
 {% else %}
-<p><strong>@{{ bot.username }}</strong> posts to <strong dir="auto">{{ bot.title }}</strong>.</p>
+<p><strong>@{{ bot.username }}</strong> posts to <strong dir="auto">{{ bot.title }}</strong> <span class="tag">{{ bot.kind or "Group" }}</span></p>
 <form method="post" action="/group/test"><button>Send a test message</button></form>
 <h2>Channels to copy</h2>
 {% if channels %}
@@ -44,6 +44,9 @@
 {% else %}
 <p><a href="/channels">Add a channel</a> first.</p>
 {% endif %}
+{% endif %}
+{% if bot.group %}
+<form method="post" action="/group/change"><button class="plain">Choose another group or channel</button></form>
 {% endif %}
 {% if bot %}
 <form method="post" action="/group/disconnect"><button class="plain">Disconnect this bot</button></form>

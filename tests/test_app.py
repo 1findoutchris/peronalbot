@@ -54,6 +54,8 @@ class FakeTelegram:
         if method == "getChat":
             if str(params["chat_id"]).startswith("@"):
                 return ok({"type": "channel", "has_protected_content": self.protected})
+            if params["chat_id"] == -200:
+                return ok({"id": -200, "type": "channel", "title": "My channel", "username": "news"})
             return ok({"id": params["chat_id"], "type": "supergroup", "title": "My group"})
         if self.reply:
             reply, self.reply = self.reply, None
@@ -270,7 +272,7 @@ def connect_group(web):
     wait_for(lambda: len(web.db.posts(limit=999)) == 60)
     assert "does not accept" in web.post("/group/connect", data={"token": TOKEN[:-1] + "B"}).text
     assert "@my_bot" in web.post("/group/connect", data={"token": TOKEN}).text
-    assert "No group found" in web.post("/group/find").text
+    assert "Nothing found" in web.post("/group/find").text
     web.fake.updates = [{"my_chat_member": {"chat": {"id": -100, "type": "supergroup", "title": "My group"}}},
                         {"message": {"chat": {"id": 5, "type": "private"}}}]
     assert 'value="-100"' in web.post("/group/find").text
@@ -308,7 +310,7 @@ def test_removed_bot_stops_and_resumes_without_loss(web):
     web.fake.posts["News"].update({101: "one", 102: "two"})
     web.fake.reply = {"error_code": 403, "description": "Forbidden: bot was kicked"}
     recheck(web)
-    wait_for(lambda: "cannot post in the group" in web.get("/group").text)
+    wait_for(lambda: "cannot post there" in web.get("/group").text)
     assert web.fake.sent == []
     recheck(web)
     wait_for(lambda: [p["text"] for _, p in web.fake.sent] == ["one", "two"])
@@ -331,6 +333,29 @@ def test_respects_channels_that_forbid_copying(web):
     wait_for(lambda: "does not allow copying" in web.get("/group").text)
     assert web.fake.sent == [] and not web.db.channels()[0]["shared"]
     assert "does not allow its posts" in web.post("/group/channels", data={"channel": str(web.db.channels()[0]["id"])}).text
+
+
+def test_channels_can_be_found_and_used(web):
+    connect_group(web)
+    web.post("/group/change")
+    assert web.config.bot == {"token": TOKEN, "username": "my_bot"}
+    channel = {"id": -200, "type": "channel", "title": "My channel"}
+    left = {"id": -300, "type": "channel", "title": "Old channel"}
+    web.fake.updates += [{"my_chat_member": {"chat": channel, "new_chat_member": {"status": "administrator"}}},
+                         {"channel_post": {"chat": channel}}, {"channel_post": {"chat": left}},
+                         {"my_chat_member": {"chat": left, "new_chat_member": {"status": "left"}}}]
+    page = web.post("/group/find").text
+    assert page.count("My channel") == 1 and "My group" in page and "Old channel" not in page
+    assert "My channel" in web.post("/group/choose", data={"chat_id": "-200"}).text
+    web.post("/group/test")
+    assert web.fake.sent[-1][1]["chat_id"] == -200
+    # That channel is also the followed one: copying it into itself is refused.
+    web.fake.sent.clear()
+    web.fake.posts["News"][101] = "one"
+    recheck(web)
+    wait_for(lambda: "cannot be copied there" in web.get("/group").text)
+    assert not web.db.channels()[0]["shared"] and web.fake.sent == []
+    assert "cannot be copied there" in web.post("/group/channels", data={"channel": str(web.db.channels()[0]["id"])}).text
 
 
 def test_disconnect_forgets_the_token(web):

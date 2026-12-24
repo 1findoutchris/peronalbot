@@ -203,19 +203,24 @@ def create_app(config: Config | None = None, transport=None) -> FastAPI:
             return go("/group")
         try:
             if action == "find":
-                return group_page(request, groups=await sharer.find_groups())
+                return group_page(request, chats=await sharer.find_chats())
+            if action == "change":
+                config.save_bot({k: config.bot[k] for k in ("token", "username")})
+                sharer.error = ""
             if action == "choose":
                 chat_id = str(form.get("chat_id", ""))
                 if not re.fullmatch(r"-?[0-9]{1,18}", chat_id):
-                    raise ShareError("Choose a group from the list.")
-                await sharer.choose_group(int(chat_id))
+                    raise ShareError("Choose a group or channel from the list.")
+                await sharer.choose_chat(int(chat_id))
             elif action == "test":
                 await sharer.send_test()
-                return group_page(request, notice="Test message sent. Check your group.")
+                return group_page(request, notice="Test message sent. Check your group or channel.")
             elif action == "channels":
                 chosen = set(form.getlist("channel"))
                 for c in db.channels(active_only=True):
                     on = str(c["id"]) in chosen
+                    if on and sharer.is_target(c):
+                        raise ShareError(f"{c['title']} is where the bot posts, so it cannot be copied there.")
                     if on and not c["shared"] and await sharer.refuses_copies(c["username"]):
                         raise ShareError(f"{c['title']} does not allow its posts to be copied.")
                     if on != bool(c["shared"]):

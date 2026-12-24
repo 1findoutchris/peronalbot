@@ -5,10 +5,10 @@ channel's web page (`t.me/s/name`), so it needs no Telegram account, login or ke
 
 It cannot read private channels, groups, or channels without a public web page.
 
-## Copy to a group
+## Copy to a group or channel
 
-Under **Copy to group**, connect a bot made with BotFather, choose a group it is
-in, and tick channels. New posts are sent there with links, email addresses and
+Under **Copy posts**, connect a bot made with BotFather, choose a group it is
+in or a channel where it is an admin, and tick channels. New posts are sent there with links, email addresses and
 @names removed. Text inside pictures cannot be changed. Polls are left out, and
 channels whose owner has turned off copying are refused.
 

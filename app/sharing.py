@@ -1,4 +1,4 @@
-"""Copies new posts to the owner's group through their own bot, without links or @names."""
+"""Copies new posts to the owner's group or channel through their own bot, without links or @names."""
 import asyncio
 import logging
 import re
@@ -10,6 +10,7 @@ from .db import Database
 
 log = logging.getLogger("sharing")
 PAUSE = 3.5  # Telegram allows about 20 messages a minute in a group
+KINDS = {"group": "Group", "supergroup": "Group", "channel": "Channel"}
 TOKEN = re.compile(r"\d{6,14}:[A-Za-z0-9_-]{30,60}")
 CAPTION_LIMIT, TEXT_LIMIT = 1024, 4096
 
@@ -81,29 +82,34 @@ class Sharer:
         self.config.save_bot({"token": token, "username": me["username"]})
         self.error = ""
 
-    async def find_groups(self) -> list[dict]:
+    async def find_chats(self) -> list[dict]:
         try:
-            updates = await self.call("getUpdates", allowed_updates=["message", "my_chat_member"])
+            updates = await self.call("getUpdates", allowed_updates=["message", "channel_post", "my_chat_member"])
         except ApiError as exc:
             if exc.code == 409:
                 raise ShareError("Another program is already using this bot. Make a new bot in BotFather "
                                  "for this dashboard.") from None
             raise ShareError("Telegram refused that. Check that the bot still exists.") from None
-        groups = {}
+        chats = {}
         for update in updates:
-            chat = (update.get("message") or update.get("my_chat_member") or {}).get("chat", {})
-            if chat.get("type") in ("group", "supergroup"):
-                groups[chat["id"]] = {"id": chat["id"], "title": chat.get("title", "Group")}
-        return list(groups.values())
+            event = update.get("message") or update.get("channel_post") or update.get("my_chat_member") or {}
+            chat = event.get("chat", {})
+            if chat.get("type") not in KINDS:
+                continue
+            chats[chat["id"]] = {"id": chat["id"], "title": chat.get("title", "No name"), "kind": KINDS[chat["type"]]}
+            if event.get("new_chat_member", {}).get("status") in ("left", "kicked"):  # removed since
+                del chats[chat["id"]]
+        return sorted(chats.values(), key=lambda c: (c["kind"], c["title"].casefold()))
 
-    async def choose_group(self, chat_id: int):
+    async def choose_chat(self, chat_id: int):
         try:
             chat = await self.call("getChat", chat_id=chat_id)
         except ApiError:
-            raise ShareError("The bot is not in that group. Add it, then search again.") from None
-        if chat.get("type") not in ("group", "supergroup"):
-            raise ShareError("That is not a group.")
-        self.config.save_bot({**self.config.bot, "group": chat["id"], "title": chat.get("title", "Group")})
+            raise ShareError("The bot is not in that group or channel. Add it, then search again.") from None
+        if chat.get("type") not in KINDS:
+            raise ShareError("That is not a group or channel.")
+        self.config.save_bot({**self.config.bot, "group": chat["id"], "title": chat.get("title", "No name"),
+                              "kind": KINDS[chat["type"]], "chat_username": chat.get("username", "")})
         self.error = ""
 
     async def send_test(self):
@@ -112,6 +118,10 @@ class Sharer:
         except ApiError as exc:
             raise ShareError(self.group_problem(exc) or "Telegram refused the test message.") from None
         self.error = ""
+
+    def is_target(self, channel) -> bool:
+        """Copying a channel into itself would never end."""
+        return channel["username"].lower() == self.config.bot.get("chat_username", "").lower()
 
     async def refuses_copies(self, username: str) -> bool:
         """True when the channel's owner has turned off copying."""
@@ -126,7 +136,8 @@ class Sharer:
         if exc.code == 401:
             return "The bot token no longer works. Connect the bot again."
         if exc.code == 403 or "chat not found" in exc.text or "rights" in exc.text:
-            return "The bot cannot post in the group. Check that it is still a member and allowed to send messages."
+            return ("The bot cannot post there. In a channel it must be an admin that can post messages; "
+                    "in a group it must be a member that can send messages.")
         return None
 
     async def post(self, channel, post):
@@ -160,6 +171,10 @@ class Sharer:
         """Send unsent posts of a channel, oldest first. Returns seconds to wait if Telegram says so."""
         channel = self.db.channel(channel_id)
         if not channel["shared"] or not self.config.bot.get("group"):
+            return 0
+        if self.is_target(channel):
+            self.db.set_shared(channel_id, False)
+            self.error = f"{channel['title']} is where the bot posts, so it cannot be copied there."
             return 0
         if channel["shared_up_to"] is None:  # just turned on, before its first check
             self.db.mark_shared(channel_id, channel["last_message_id"])
