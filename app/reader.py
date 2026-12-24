@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup, NavigableString
 
 from .config import Config
 from .db import Database
+from .sharing import Sharer
 
 log = logging.getLogger("reader")
 FIRST_PAGES = 3  # a new channel: about its latest 50 posts
@@ -88,11 +89,14 @@ def parse_page(html: str, name: str) -> Page:
         body = post.select_one(".js-message_text")
         media = next((label for css, label in MEDIA.items() if post.select_one("." + css)), None)
         text = message_text(body).strip() if body else ""
+        album = sorted({int(m[1]) for a in post.select("a[href]")
+                        if (m := re.search(rf"/{re.escape(owner)}/(\d+)\?single", a["href"], re.I))})
         posts.append({
             "message_id": int(number),
             "posted_at": datetime.fromisoformat(date["datetime"]).astimezone(timezone.utc).isoformat(),
             "text": text,
             "media": media or (None if text else "Open in Telegram to view"),
+            "album": ",".join(map(str, album)) if len(album) > 1 else None,
         })
     if not header and not posts:
         raise ChannelError("This channel has no public web page. It may be private, a group, or misspelled.")
@@ -100,8 +104,8 @@ def parse_page(html: str, name: str) -> Page:
 
 
 class Reader:
-    def __init__(self, config: Config, db: Database, transport=None):
-        self.config, self.db = config, db
+    def __init__(self, config: Config, db: Database, sharer: Sharer, transport=None):
+        self.config, self.db, self.sharer = config, db, sharer
         self.http = httpx.AsyncClient(
             base_url="https://t.me", transport=transport, timeout=20,
             headers={"User-Agent": "Mozilla/5.0 (compatible; channel-reader/1.0)", "Accept-Language": "en"},
@@ -166,6 +170,9 @@ class Reader:
             except Exception as exc:
                 self.db.set_error(channel["id"], "Could not read it just now. Trying again soon.")
                 log.warning("Channel %s failed: %s", channel["id"], type(exc).__name__)
+            if wait := await self.sharer.share_new(channel["id"]):
+                log.info("Telegram asked the bot to wait %d seconds", wait)
+                return wait
             await asyncio.sleep(PAUSE)
         self.status = ""
         self.last_check = datetime.now(timezone.utc).isoformat()

@@ -5,6 +5,13 @@ channel's web page (`t.me/s/name`), so it needs no Telegram account, login or ke
 
 It cannot read private channels, groups, or channels without a public web page.
 
+## Copy to a group
+
+Under **Copy to group**, connect a bot made with BotFather, choose a group it is
+in, and tick channels. New posts are sent there with links, email addresses and
+@names removed. Text inside pictures cannot be changed. Polls are left out, and
+channels whose owner has turned off copying are refused.
+
 ## Settings
 
 | Variable | Needed | Meaning |
@@ -14,7 +21,7 @@ It cannot read private channels, groups, or channels without a public web page.
 | `DATA_DIR` | no | Where data is kept (`/data` in Docker) |
 | `POLL_SECONDS` | no | Time between checks, 300 by default, at least 60 |
 
-A password changed in the dashboard replaces `DASHBOARD_PASSWORD`. If you forget
+A password changed in the dashboard replaces `DASHBOARD_PASSWORD`. `DATA_DIR` also holds the bot token. If you forget
 it, set `DASHBOARD_PASSWORD` to a new value and redeploy.
 
 ## Deploy on Railway

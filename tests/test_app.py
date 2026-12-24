@@ -7,12 +7,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import reader as reader_module
+from app import sharing
 from app.config import Config
 from app.db import Database
 from app.main import create_app, linkify
 from app.reader import ChannelError, channel_name, parse_page
 
 PASSWORD = "correct horse"
+TOKEN = "123456789:" + "A" * 35
 
 
 def post_html(name, number, body, extra=""):
@@ -35,9 +37,33 @@ class FakeTelegram:
     def __init__(self):
         self.posts = {"News": {i: f"news {i}" for i in range(1, 101)},
                       "Tips": {1: "<b>100%</b> &lt;script&gt;<br/>see https://example.com/a."}}
+        self.sent, self.updates, self.reply, self.protected = [], [], None, False
+        self.html = {}
         self.fail_on, self.limited, self.requests = None, False, []
 
+    def bot(self, request):
+        _, token, method = request.url.path.split("/")
+        params = json.loads(request.content)
+        ok = lambda result: httpx.Response(200, json={"ok": True, "result": result})
+        if token != "bot" + TOKEN:
+            return httpx.Response(401, json={"ok": False, "error_code": 401, "description": "Unauthorized"})
+        if method == "getMe":
+            return ok({"username": "my_bot"})
+        if method == "getUpdates":
+            return ok(self.updates)
+        if method == "getChat":
+            if str(params["chat_id"]).startswith("@"):
+                return ok({"type": "channel", "has_protected_content": self.protected})
+            return ok({"id": params["chat_id"], "type": "supergroup", "title": "My group"})
+        if self.reply:
+            reply, self.reply = self.reply, None
+            return httpx.Response(reply["error_code"], json={"ok": False, **reply})
+        self.sent.append((method, params))
+        return ok({"message_id": 1})
+
     def __call__(self, request):
+        if request.url.host == "api.telegram.org":
+            return self.bot(request)
         assert request.url.host == "t.me"
         self.requests.append(str(request.url))
         if self.limited:
@@ -51,12 +77,13 @@ class FakeTelegram:
         before = int(request.url.params.get("before", 10**9))
         ids = sorted(i for i in self.posts[name] if i < before)[-20:]
         return httpx.Response(200, text=page_html(f"{name} channel", [
-            post_html(name, i, self.posts[name][i]) for i in ids]))
+            post_html(name, i, self.posts[name][i], self.html.get(i, "")) for i in ids]))
 
 
 @pytest.fixture(autouse=True)
 def no_pause(monkeypatch):
     monkeypatch.setattr(reader_module, "PAUSE", 0)
+    monkeypatch.setattr(sharing, "PAUSE", 0)
 
 
 def start(tmp_path, fake=None, **options):
@@ -235,6 +262,92 @@ def test_temporary_password(tmp_path):
     with start(tmp_path, password="a new hosting password") as web:  # forgotten: reset from hosting
         assert sign_in(web, "my own password").status_code == 401
         assert sign_in(web, "a new hosting password").status_code == 200
+
+
+def connect_group(web):
+    sign_in(web)
+    add(web, "News")
+    wait_for(lambda: len(web.db.posts(limit=999)) == 60)
+    assert "does not accept" in web.post("/group/connect", data={"token": TOKEN[:-1] + "B"}).text
+    assert "@my_bot" in web.post("/group/connect", data={"token": TOKEN}).text
+    assert "No group found" in web.post("/group/find").text
+    web.fake.updates = [{"my_chat_member": {"chat": {"id": -100, "type": "supergroup", "title": "My group"}}},
+                        {"message": {"chat": {"id": 5, "type": "private"}}}]
+    assert 'value="-100"' in web.post("/group/find").text
+    web.post("/group/choose", data={"chat_id": "-100"})
+    page = web.post("/group/channels", data={"channel": str(web.db.channels()[0]["id"])}).text
+    assert "Saved" in page and "checked" in page and TOKEN not in page
+
+
+def test_copies_only_new_posts_without_links_or_names(web, caplog):
+    connect_group(web)
+    recheck(web)
+    time.sleep(0.3)
+    assert web.fake.sent == []  # nothing old
+    news, single = web.fake.posts["News"], '<a class="tgme_widget_message_photo_wrap" href="https://t.me/News/{0}{1}"></a>'
+    news.update({101: 'Goal! <a href="https://a.b/c">Watch here</a><br/>Join t.me/News<br/>@News', 102: "@only_name",
+                 103: "Photo by @someone", 104: "Album www.site.com", 110: "@News"})
+    web.fake.html = {103: single.format(103, ""), 104: single.format(104, "?single") + single.format(105, "?single"),
+                     110: single.format(110, "")}
+    recheck(web)
+    wait_for(lambda: web.db.channels()[0]["shared_up_to"] == 110)
+    sent = [(m, {k: v for k, v in p.items() if k not in ("chat_id", "link_preview_options")}) for m, p in web.fake.sent]
+    assert sent == [
+        ("sendMessage", {"text": "Goal! Watch here\nJoin"}),
+        ("copyMessage", {"from_chat_id": "@News", "message_id": 103, "caption": "Photo by"}),
+        ("copyMessages", {"from_chat_id": "@News", "message_ids": [104, 105], "remove_caption": True}),
+        ("sendMessage", {"text": "Album"}),
+        ("copyMessage", {"from_chat_id": "@News", "message_id": 110, "caption": ""}),
+    ]
+    assert all(p["chat_id"] == -100 for _, p in web.fake.sent)
+    assert TOKEN not in caplog.text
+
+
+def test_removed_bot_stops_and_resumes_without_loss(web):
+    connect_group(web)
+    web.fake.posts["News"].update({101: "one", 102: "two"})
+    web.fake.reply = {"error_code": 403, "description": "Forbidden: bot was kicked"}
+    recheck(web)
+    wait_for(lambda: "cannot post in the group" in web.get("/group").text)
+    assert web.fake.sent == []
+    recheck(web)
+    wait_for(lambda: [p["text"] for _, p in web.fake.sent] == ["one", "two"])
+    wait_for(lambda: "cannot post" not in web.get("/group").text)
+
+
+def test_waits_when_told_to(web):
+    connect_group(web)
+    web.fake.posts["News"][101] = "one"
+    web.fake.reply = {"error_code": 429, "description": "Too Many Requests", "parameters": {"retry_after": 1}}
+    recheck(web)
+    wait_for(lambda: [p["text"] for _, p in web.fake.sent] == ["one"])
+
+
+def test_respects_channels_that_forbid_copying(web):
+    connect_group(web)
+    web.fake.protected = True
+    web.fake.posts["News"][101] = "one"
+    recheck(web)
+    wait_for(lambda: "does not allow copying" in web.get("/group").text)
+    assert web.fake.sent == [] and not web.db.channels()[0]["shared"]
+    assert "does not allow its posts" in web.post("/group/channels", data={"channel": str(web.db.channels()[0]["id"])}).text
+
+
+def test_disconnect_forgets_the_token(web):
+    connect_group(web)
+    web.post("/group/disconnect")
+    assert not web.db.channels()[0]["shared"]
+    assert TOKEN not in (web.config.data_dir / "settings.json").read_text()
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("ዜና @tikvahethsport", "ዜና"), ("ሊንክt.me/abc ይመልከቱ", "ሊንክ ይመልከቱ"),
+    ("Mail me@site.com now", "Mail now"), ("Read (https://a.b/c_(d)) more", "Read more"),
+    ("Arsenal 2.1 Chelsea. Next 3.5", "Arsenal 2.1 Chelsea. Next 3.5"), ("Goal.He scored", "Goal.He scored"),
+    ("#sport 10:30", "#sport 10:30"), ("https://t.me/+AbC", ""), ("bit.ly/x", ""), ("Visit Example.COM!", "Visit !"),
+    ("a\n\n@x\n\nb", "a\n\nb"), ("tg://resolve?domain=x", "")])
+def test_clean(text, expected):
+    assert sharing.clean(text) == expected
 
 
 def test_linkify():

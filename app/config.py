@@ -68,6 +68,14 @@ class Config:
         temp.replace(self._file)
         self.saved = saved
 
+    @property
+    def bot(self) -> dict:
+        """The bot that copies posts: token, username, and once chosen group and title."""
+        return self.saved.get("bot", {})
+
+    def save_bot(self, bot: dict):
+        self._save(bot=bot)
+
     def save_password(self, password: str):
         self._save(password=hash_password(password), replaces=hash_password(self.password))
 

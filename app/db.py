@@ -28,6 +28,11 @@ class Database:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        for table, column in (("channels", "shared INTEGER NOT NULL DEFAULT 0"),
+                              ("channels", "shared_up_to INTEGER"), ("posts", "album TEXT")):
+            known = [row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")]
+            if column.split()[0] not in known:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
 
     def close(self):
         self.conn.close()
@@ -57,13 +62,38 @@ class Database:
 
     def remove_channel(self, channel_id: int):
         with self.conn:
-            self.conn.execute("UPDATE channels SET active = 0 WHERE id = ?", (channel_id,))
+            self.conn.execute("UPDATE channels SET active = 0, shared = 0 WHERE id = ?", (channel_id,))
+
+    def channel(self, channel_id: int):
+        return self.conn.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
+
+    def set_shared(self, channel_id: int, shared: bool):
+        """Turn copying on from now, or off. Unknown position (never checked) is NULL."""
+        with self.conn:
+            self.conn.execute(
+                """UPDATE channels SET shared_up_to = CASE WHEN shared THEN shared_up_to
+                   ELSE NULLIF(last_message_id, 0) END, shared = ? WHERE id = ?""",
+                (shared, channel_id),
+            )
+
+    def mark_shared(self, channel_id: int, message_id: int):
+        with self.conn:
+            self.conn.execute(
+                "UPDATE channels SET shared_up_to = ? WHERE id = ?", (message_id, channel_id)
+            )
+
+    def unshared_posts(self, channel_id: int, after: int):
+        return self.conn.execute(
+            "SELECT * FROM posts WHERE channel_id = ? AND message_id > ? ORDER BY message_id",
+            (channel_id, after),
+        ).fetchall()
 
     def save_posts(self, channel_id: int, posts: list[dict], last_message_id: int, title: str):
         with self.conn:
             self.conn.executemany(
                 """INSERT OR IGNORE INTO posts
-                   VALUES (:channel_id, :message_id, :posted_at, :text, :media)""",
+                   (channel_id, message_id, posted_at, text, media, album)
+                   VALUES (:channel_id, :message_id, :posted_at, :text, :media, :album)""",
                 [{"channel_id": channel_id, **p} for p in posts],
             )
             self.conn.execute(

@@ -16,6 +16,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from .config import MIN_PASSWORD, Config
 from .db import Database
 from .reader import ChannelError, Reader
+from .sharing import Sharer, ShareError
 
 HERE = Path(__file__).parent
 PAGE = 50
@@ -49,7 +50,8 @@ def create_app(config: Config | None = None, transport=None) -> FastAPI:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     config.load()
     db = Database(config.data_dir / "bot.db")
-    reader = Reader(config, db, transport)
+    sharer = Sharer(config, db, transport)
+    reader = Reader(config, db, sharer, transport)
     failures: list[float] = []
 
     @asynccontextmanager
@@ -59,13 +61,14 @@ def create_app(config: Config | None = None, transport=None) -> FastAPI:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await reader.close()
+        await sharer.close()
         db.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.reader, app.state.db = reader, db
     templates = Jinja2Templates(HERE / "templates")
     templates.env.filters["linkify"] = linkify
-    templates.env.globals.update(post_link=post_link, reader=reader, config=config)
+    templates.env.globals.update(post_link=post_link, reader=reader, sharer=sharer, config=config)
 
     def page(request, name, status_code=200, **context):
         return templates.TemplateResponse(request, name, context, status_code=status_code)
@@ -169,5 +172,57 @@ def create_app(config: Config | None = None, transport=None) -> FastAPI:
     async def remove_channel(channel_id: int):
         db.remove_channel(channel_id)
         return go("/channels")
+
+    def group_page(request, status_code=200, **context):
+        return page(request, "group.html", status_code, channels=db.channels(active_only=True), **context)
+
+    @app.get("/group")
+    async def group(request: Request):
+        return group_page(request)
+
+    @app.post("/group/connect")
+    async def connect_bot(request: Request, token: str = Form("")):
+        try:
+            await sharer.connect(token)
+        except ShareError as exc:
+            return group_page(request, 400, error=str(exc))
+        return go("/group")
+
+    @app.post("/group/disconnect")
+    async def disconnect_bot():
+        for c in db.channels():
+            db.set_shared(c["id"], False)
+        config.save_bot({})
+        sharer.error = ""
+        return go("/group")
+
+    @app.post("/group/{action}")
+    async def group_action(request: Request, action: str):
+        form = await request.form()
+        if not config.bot or (action in ("test", "channels") and not config.bot.get("group")):
+            return go("/group")
+        try:
+            if action == "find":
+                return group_page(request, groups=await sharer.find_groups())
+            if action == "choose":
+                chat_id = str(form.get("chat_id", ""))
+                if not re.fullmatch(r"-?[0-9]{1,18}", chat_id):
+                    raise ShareError("Choose a group from the list.")
+                await sharer.choose_group(int(chat_id))
+            elif action == "test":
+                await sharer.send_test()
+                return group_page(request, notice="Test message sent. Check your group.")
+            elif action == "channels":
+                chosen = set(form.getlist("channel"))
+                for c in db.channels(active_only=True):
+                    on = str(c["id"]) in chosen
+                    if on and not c["shared"] and await sharer.refuses_copies(c["username"]):
+                        raise ShareError(f"{c['title']} does not allow its posts to be copied.")
+                    if on != bool(c["shared"]):
+                        db.set_shared(c["id"], on)
+                return group_page(request, notice="Saved.")
+        except ShareError as exc:
+            return group_page(request, 400, error=str(exc))
+        return go("/group")
 
     return app
